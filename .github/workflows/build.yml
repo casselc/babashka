@@ -7,12 +7,11 @@ on:
       - "logo/**"
     branches:
       - master
+  # fork only: build stacked PRs too (drop before upstreaming)
   pull_request:
     paths-ignore:
       - "**.md"
       - "logo/**"
-    branches:
-      - master
 
 # The group is literal because both workflows are named "build".
 concurrency:
