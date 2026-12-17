@@ -15,7 +15,7 @@ A preview of the next release can be installed from
 
 ## Unreleased
 
-- Add `bb mcp`, a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio (or Streamable HTTP with `--http [addr]`) that lets AI agents search bb's built-in namespaces, docstrings, sources and Java classes and evaluate code
+- Add `bb mcp`, a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio (or Streamable HTTP with `--http [addr]`) that lets AI agents search bb's built-in namespaces, docstrings, sources and Java classes, and evaluate code in named, isolated environments
 
 ## 1.13.232 (2026-12-16)
 
