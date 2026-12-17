@@ -81,3 +81,21 @@
       (is (str/includes? (text (rs 5)) "3")))
     (testing "eval_status lists jobs"
       (is (str/includes? (text (rs 6)) "1: eval_persist in env bg, finished")))))
+
+(deftest run-script-background-test
+  (let [slow (java.io.File/createTempFile "bb-mcp-slow" ".clj")
+        forever (java.io.File/createTempFile "bb-mcp-forever" ".clj")
+        _ (spit slow "(dotimes [i 3] (println :slice i) (Thread/sleep 300))")
+        _ (spit forever "(loop [] (Thread/sleep 100) (recur))")
+        rs (mcp (call 1 "run_script" {:path (str slow) :background true})
+                (call 2 "eval_status" {:id "1" :wait_ms 20000})
+                (call 3 "run_script" {:path (str forever) :background true})
+                (call 4 "eval_cancel" {:id "2"})
+                (call 5 "run_script" {:path (str forever) :timeout_ms 500}))]
+    (.delete slow)
+    (.delete forever)
+    (is (str/includes? (text (rs 1)) "Started job 1"))
+    (is (str/includes? (text (rs 2)) "--- exit 0"))
+    (is (str/includes? (text (rs 2)) ":slice 2"))
+    (is (str/includes? (text (rs 4)) "cancelled"))
+    (is (str/includes? (text (rs 5)) "timed out"))))

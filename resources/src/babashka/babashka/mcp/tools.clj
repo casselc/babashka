@@ -604,7 +604,7 @@
                    (and prep (>= prep 200)) (conj (str prep " ms preparing"))
                    run (conj (str run " ms running")))))
 
-(def ^:dynamic ^:private *job*
+(def ^:dynamic *job*
   "The background job (an atom) the current evaluation runs for, or nil."
   nil)
 
@@ -840,7 +840,9 @@
     (str "Started job " id " (" label "). eval_status with id " (pr-str id)
          " shows its output so far; eval_cancel stops it.")))
 
-(defn- background [args label f]
+(defn background
+  "Runs (f args) now, or as a background job when args has :background."
+  [args label f]
   (if (:background args)
     (start-job label #(f (update args :timeout_ms (fnil identity 600000))))
     (f args)))
@@ -872,7 +874,7 @@
       (str/join "\n" (for [[id j] js :let [{:keys [label started finished] :as v} @j]]
                        (str id ": " label ", " (job-state v) ", "
                             (- (or finished (now)) started) " ms")))
-      "No background jobs. Pass background true to eval, eval_persist or isolated_eval.")
+      "No background jobs. Pass background true to eval, eval_persist, isolated_eval or run_script.")
     (if-let [job (@jobs (str id))]
       (let [wait-until (+ (now) (min (or wait_ms 0) 60000))]
         ;; long-poll: return early when the job finishes
@@ -899,8 +901,10 @@
     (if (:result @job)
       (str "Job " id " had already finished.")
       (do (swap! job assoc :cancel-at (now))
-          (when (identical? job (:job @eval-holder))
-            (reset! eval-deadline 0))
+          (if-let [cancel! (:cancel! @job)]
+            (cancel!)
+            (when (identical? job (:job @eval-holder))
+              (reset! eval-deadline 0)))
           ;; give it a moment to stop and report
           (tool-eval-status {:id id :wait_ms 3000})))
     {:error? true :text (str "No job " id ".")}))

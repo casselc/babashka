@@ -22,6 +22,7 @@ A preview of the next release can be installed from
 - `bb mcp`: `run_script` runs a file in a fresh bb process and returns its exit code, stdout and stderr; a timeout names the top-level form that was running
 - `bb mcp`: over stdio, `eval`, `eval_persist`, `isolated_eval` and `repl_eval` send MCP progress notifications each second (elapsed time, current form, new output) when the client passes a progressToken; a timeout returns the output printed so far
 - `bb mcp`: `background: true` on `eval`, `eval_persist` and `isolated_eval` returns a job id at once; `eval_status` shows output so far, the current form and elapsed time (or the result), and `eval_cancel` stops the job
+- `bb mcp`: `run_script` streams the script's output: as progress notifications, or with `background: true` through `eval_status`, and `eval_cancel` kills the process
 
 ## 1.13.232 (2026-12-16)
 
