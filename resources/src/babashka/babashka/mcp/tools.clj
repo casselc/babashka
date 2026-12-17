@@ -604,6 +604,10 @@
                    (and prep (>= prep 200)) (conj (str prep " ms preparing"))
                    run (conj (str run " ms running")))))
 
+(def ^:dynamic ^:private *job*
+  "The background job (an atom) the current evaluation runs for, or nil."
+  nil)
+
 (defn- code-chunks
   "code cut after each top-level form that has a position, so evaluation
   can go form by form and a timeout can say where it was. Each chunk is
@@ -664,9 +668,13 @@
                   ". Only one evaluation runs at a time; try again when it finishes."
                   " An evaluation that timed out in a blocking Java call can hold the lock until that call returns.")}
 
+      (some-> *job* deref :cancel-at)
+      (do (.release ^java.util.concurrent.Semaphore eval-permit)
+          {:error? true :text "Cancelled before it started."})
+
       :else
       (let [acquired (now)
-            _ (reset! eval-holder {:label label :since acquired})
+            _ (reset! eval-holder {:label label :since acquired :job *job*})
             phases (atom {:wait (- acquired asked)})
             run-start (promise)
             _ (reset! eval-deadline Long/MAX_VALUE)
@@ -683,6 +691,7 @@
             form-at (fn []
                       (when-let [row @at-row]
                         (str "line " row ": " (str/trim (nth (str/split-lines code) (dec row) "")))))
+            _ (when *job* (swap! *job* assoc :out-w out-w :err-w err-w :form-at form-at :run-start run-start))
             fut (future
                   (try
                     (reset! saved (when-not keep? (save-state ctx)))
@@ -729,6 +738,7 @@
                                    (when (seq e) (str "\n[stderr] " e)))))))
                     (cond
                       (not= ::pending r) r
+                      (when-let [c (some-> *job* deref :cancel-at)] (> t (+ c 1000))) ::timeout
                       (and (realized? run-start) (> t (+ @run-start timeout 1000))) ::timeout
                       (and (not (realized? run-start)) (> t (+ acquired (max timeout 30000)))) ::timeout
                       :else (recur))))
@@ -741,9 +751,10 @@
         (if timed-out?
           {:error? true
            :ran? (realized? run-start)
-           :text (str "Timed out: "
+           :text (str (if (some-> *job* deref :cancel-at) "Cancelled: " "Timed out: ")
                       (if (realized? run-start)
-                        (str "the code ran " (:run ph) " ms and was stopped (timeout_ms " timeout ")."
+                        (str "the code ran " (:run ph) " ms and was stopped"
+                             (when-not (some-> *job* deref :cancel-at) (str " (timeout_ms " timeout ")")) "."
                              (some->> (form-at) (str " It was in the form at ") (#(str % "."))))
                         (str "preparing the environment took " (:prep ph) " ms, so the code never started."))
                       " Time spent: " (timing ph) "."
@@ -803,11 +814,49 @@
                            :file file}))
     res))
 
-(defn tool-eval [args] (eval-in-env args false))
+;;;; background jobs: an eval that returns at once and is polled
 
-(defn tool-eval-persist [args] (eval-in-env args true))
+(defonce ^:private jobs (atom {}))
+(defonce ^:private job-counter (atom 0))
 
-(defn tool-isolated-eval [{:keys [code ns timeout_ms]}]
+(defn- job-state [{:keys [result cancel-at]}]
+  (cond result "finished" cancel-at "cancelling" :else "running"))
+
+(defn- start-job
+  "Runs f, a thunk returning a tool result, in the background. Returns
+  the message naming the job."
+  [label f]
+  (let [id (str (swap! job-counter inc))
+        job (atom {:id id :label label :started (now)
+                   :seen-out (atom 0) :seen-err (atom 0)})]
+    ;; keep the 20 most recent jobs
+    (swap! jobs (fn [m] (dissoc (assoc m id job) (str (- (parse-long id) 20)))))
+    (binding [*job* job
+              ;; the tool call returns now, so its progress token is done
+              progress/*report* nil]
+      (future
+        (let [r (try (f) (catch Throwable e {:error? true :text (str "Error: " (ex-message e))}))]
+          (swap! job assoc :result r :finished (now)))))
+    (str "Started job " id " (" label "). eval_status with id " (pr-str id)
+         " shows its output so far; eval_cancel stops it.")))
+
+(defn- background [args label f]
+  (if (:background args)
+    (start-job label #(f (update args :timeout_ms (fnil identity 600000))))
+    (f args)))
+
+(defn tool-eval [args]
+  (background args (str "eval in env " (or (:env args) "default")) #(eval-in-env % false)))
+
+(defn tool-eval-persist [args]
+  (background args (str "eval_persist in env " (or (:env args) "default")) #(eval-in-env % true)))
+
+(declare isolated-eval)
+
+(defn tool-isolated-eval [args]
+  (background args "isolated_eval" isolated-eval))
+
+(defn- isolated-eval [{:keys [code ns timeout_ms]}]
   (let [fix (repair/repair code)]
     (run-eval {:ctx (sci/fork (base-ctx))
                :ns-sym (symbol (or ns "user"))
@@ -816,6 +865,45 @@
                :timeout (or timeout_ms 30000)
                :keep? false
                :label "fresh environment, discarded"})))
+
+(defn tool-eval-status [{:keys [id wait_ms]}]
+  (if-not id
+    (if-let [js (seq (sort-by #(parse-long (key %)) @jobs))]
+      (str/join "\n" (for [[id j] js :let [{:keys [label started finished] :as v} @j]]
+                       (str id ": " label ", " (job-state v) ", "
+                            (- (or finished (now)) started) " ms")))
+      "No background jobs. Pass background true to eval, eval_persist or isolated_eval.")
+    (if-let [job (@jobs (str id))]
+      (let [wait-until (+ (now) (min (or wait_ms 0) 60000))]
+        ;; long-poll: return early when the job finishes
+        (while (and (not (:result @job)) (< (now) wait-until))
+          (Thread/sleep 100))
+        (let [{:keys [label started finished result out-w err-w form-at run-start seen-out seen-err] :as j} @job]
+          (if result
+            (update result :text #(str "Job " id " (" label ") finished after "
+                                       (- finished started) " ms.\n" %))
+            (let [o (some-> out-w (progress/new-output seen-out))
+                  e (some-> err-w (progress/new-output seen-err))]
+              {:text (str "Job " id " (" label ") " (job-state j) ", "
+                          (- (now) started) " ms"
+                          (if (and run-start (realized? run-start))
+                            (some->> (form-at) (str ", in the form at "))
+                            ", waiting for the eval lock or preparing")
+                          "."
+                          (when (seq o) (str "\n--- new stdout ---\n" (truncate o)))
+                          (when (seq e) (str "\n--- new stderr ---\n" (truncate e))))}))))
+      {:error? true :text (str "No job " id ". eval_status without id lists them.")})))
+
+(defn tool-eval-cancel [{:keys [id]}]
+  (if-let [job (@jobs (str id))]
+    (if (:result @job)
+      (str "Job " id " had already finished.")
+      (do (swap! job assoc :cancel-at (now))
+          (when (identical? job (:job @eval-holder))
+            (reset! eval-deadline 0))
+          ;; give it a moment to stop and report
+          (tool-eval-status {:id id :wait_ms 3000})))
+    {:error? true :text (str "No job " id ".")}))
 
 (defn tool-list-envs [_]
   (let [es @envs]
@@ -1267,7 +1355,8 @@
                   :properties {:code {:type "string" :description "Forms; the last value is returned"}
                                :env {:type "string" :description "Environment to start from (default \"default\")"}
                                :ns {:type "string" :description "Default: the environment's current namespace"}
-                               :timeout_ms {:type "integer" :description "Default 30000"}}
+                               :timeout_ms {:type "integer" :description "Default 30000; 600000 in the background"}
+                               :background {:type "boolean" :description "Return a job id at once; poll with eval_status"}}
                   :required ["code"]}
     :fn tool-eval}
    {:name "eval_persist"
@@ -1276,7 +1365,8 @@
                   :properties {:code {:type "string" :description "Forms; the last value is returned"}
                                :env {:type "string" :description "Default \"default\""}
                                :ns {:type "string" :description "Default: the environment's current namespace"}
-                               :timeout_ms {:type "integer" :description "Default 30000"}}
+                               :timeout_ms {:type "integer" :description "Default 30000; 600000 in the background"}
+                               :background {:type "boolean" :description "Return a job id at once; poll with eval_status"}}
                   :required ["code"]}
     :fn tool-eval-persist}
    {:name "isolated_eval"
@@ -1284,9 +1374,22 @@
     :inputSchema {:type "object"
                   :properties {:code {:type "string" :description "Forms; the last value is returned"}
                                :ns {:type "string" :description "Default user"}
-                               :timeout_ms {:type "integer" :description "Default 30000"}}
+                               :timeout_ms {:type "integer" :description "Default 30000; 600000 in the background"}
+                               :background {:type "boolean" :description "Return a job id at once; poll with eval_status"}}
                   :required ["code"]}
     :fn tool-isolated-eval}
+   {:name "eval_status"
+    :description "Output so far, current form and elapsed time of a background eval, or its result once done. Without id, lists jobs."
+    :inputSchema {:type "object"
+                  :properties {:id {:type "string"}
+                               :wait_ms {:type "integer" :description "Wait up to this long (max 60000) for it to finish first"}}}
+    :fn tool-eval-status}
+   {:name "eval_cancel"
+    :description "Stop a background eval."
+    :inputSchema {:type "object"
+                  :properties {:id {:type "string"}}
+                  :required ["id"]}
+    :fn tool-eval-cancel}
    {:name "list_envs"
     :description "Environments and their current namespace."
     :inputSchema {:type "object" :properties {}}

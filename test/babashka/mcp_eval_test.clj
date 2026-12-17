@@ -62,3 +62,22 @@
     (testing "the result still comes last"
       (is (= 1 (:id (last msgs))))
       (is (str/includes? (-> (last msgs) :result :content first :text) ":done")))))
+
+(deftest background-eval-test
+  (let [rs (mcp (call 1 "eval_persist" {:env "bg" :background true
+                                        :code "(dotimes [i 3] (println :slice i) (Thread/sleep 300)) :done"})
+                (call 2 "eval_status" {:id "1" :wait_ms 20000})
+                (call 3 "eval" {:background true :code "(loop [] (recur))"})
+                (call 4 "eval_cancel" {:id "2"})
+                (call 5 "eval" {:code "(+ 1 2)"})
+                (call 6 "eval_status" {}))]
+    (testing "a background eval returns a job id, and eval_status its result"
+      (is (str/includes? (text (rs 1)) "Started job 1"))
+      (is (str/includes? (text (rs 2)) "finished after"))
+      (is (str/includes? (text (rs 2)) ":slice 2"))
+      (is (str/includes? (text (rs 2)) ":done")))
+    (testing "eval_cancel stops a busy loop and frees the eval lock"
+      (is (str/includes? (text (rs 4)) "Cancelled"))
+      (is (str/includes? (text (rs 5)) "3")))
+    (testing "eval_status lists jobs"
+      (is (str/includes? (text (rs 6)) "1: eval_persist in env bg, finished")))))

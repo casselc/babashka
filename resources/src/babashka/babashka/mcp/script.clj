@@ -29,7 +29,7 @@
            :text (str "Timed out after " ms " ms; the process was killed.")})
       (let [{:keys [exit out err]} res]
         {:error? (not (zero? exit))
-         :text (str "--- exit " exit ", " ms " ms ---"
+         :text (str "--- exit " exit ", " ms " ms, ran " path " in " (System/getProperty "user.dir") " ---"
                     (when (seq out) (str "\n--- stdout ---\n" (truncate out)))
                     (when (seq err) (str "\n--- stderr ---\n" (truncate err))))}))))
 
