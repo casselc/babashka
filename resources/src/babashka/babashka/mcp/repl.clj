@@ -344,7 +344,8 @@
         (error "Not run: the code has unbalanced delimiters (" (:error fix) ")."
                " Reading the indentation as intended gives the code below;"
                " send it with repl_eval if that is what you meant.\n" (:code fix))
-      (if-not (.tryAcquire lock timeout TimeUnit/MILLISECONDS)
+      ;; once it holds the connection, later requests may run alongside
+      (if-not (when (.tryAcquire lock timeout TimeUnit/MILLISECONDS) (progress/release!) true)
         (error "Connection " conn-name " is still busy with another evaluation after " timeout " ms.")
         (try
           (let [start (System/currentTimeMillis)

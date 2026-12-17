@@ -66,3 +66,15 @@
   (when (pos? n)
     (str "\n[" n " more chars of " what " were not kept: the server keeps "
          max-buffer-chars " per stream]")))
+
+(def ^:dynamic *started*
+  "nil, or a promise the server waits on before reading the next request.
+  A tool delivers it (release!) once later requests can no longer overtake
+  it, e.g. when it holds its environment's lock, so requests keep their
+  order while a long one runs alongside the rest."
+  nil)
+
+(defn release!
+  "Lets the server go on to the next request while this one runs."
+  []
+  (some-> *started* (deliver true)))

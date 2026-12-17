@@ -213,3 +213,29 @@
     (testing "env_history sums up definitions, failures and changes since the export"
       (is (str/includes? (text (rs 5)) "Defines: clean, report, main. 1 failed evals."))
       (is (str/includes? (text (rs 5)) "1 evals, (re)defining clean.")))))
+
+(deftest long-call-does-not-block-test
+  (let [out (tu/bb (str/join "\n" (map json/generate-string
+                                        [(call 1 "eval_persist" {:env "slow" :timeout_ms 4000 :code "(loop [] (recur))"})
+                                         (call 2 "list_envs" {})
+                                         (call 4 "eval" {:env "other" :code "(+ 2 2)"})
+                                         (call 5 "eval" {:env "c" :timeout_ms 60000 :code "(loop [] (recur))"})
+                                         {:jsonrpc "2.0" :method "notifications/cancelled"
+                                          :params {:requestId 5 :reason "test"}}
+                                         ;; waits its turn behind call 1
+                                         (call 3 "eval" {:env "slow" :code "(+ 1 2)"})
+                                         (call 6 "env_history" {:env "slow"})]))
+                   "mcp")
+        msgs (map #(json/parse-string % true) (remove str/blank? (str/split-lines out)))
+        ids (map :id msgs)
+        by-id (into {} (map (juxt :id identity) msgs))]
+    (testing "list_envs and evals in other environments answer while an eval runs"
+      (is (< (.indexOf ids 2) (.indexOf ids 1)))
+      (is (< (.indexOf ids 4) (.indexOf ids 1)))
+      (is (str/includes? (text (by-id 2)) "request 1: eval_persist (env slow)")))
+    (testing "requests for the same environment keep their order"
+      (is (< (.indexOf ids 1) (.indexOf ids 3)))
+      (is (str/includes? (text (by-id 3)) "3"))
+      (is (str/includes? (text (by-id 6)) "(loop [] (recur))")))
+    (testing "a cancel notification stops a running call"
+      (is (str/includes? (text (by-id 5)) "Cancelled")))))

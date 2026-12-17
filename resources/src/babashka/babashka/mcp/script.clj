@@ -51,6 +51,7 @@
         out-w (java.io.StringWriter.)
         err-w (java.io.StringWriter.)
         proc (p/process (into [bb (str path)] (map str) args) {:in (or stdin "")})
+        _ (progress/release!)
         dropped (atom 0)
         ;; finished ones are pruned here too, should a call have thrown
         _ (swap! running #(conj (into #{} (filter p/alive?) %) proc))

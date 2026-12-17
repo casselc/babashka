@@ -662,7 +662,7 @@
   save-state) and notes state-changing calls it can't vouch for. Returns
   the tool result. Waiting for the eval lock and preparing are timed
   separately from running, and messages say which took the time."
-  [{:keys [ctx ns-sym code timeout keep? label on-ns file note lock]}]
+  [{:keys [ctx ns-sym code timeout keep? label on-ns file note lock after]}]
   (let [asked (now)
         {:keys [permit holder deadline]} (or lock (new-lock))]
     (cond
@@ -672,8 +672,17 @@
                   " (System/exit, Runtime .exit/.halt or babashka.process/exec)."
                   " To signal failure, throw (ex-info \"message\" {:babashka/exit 1}) instead.")}
 
-      (not (.tryAcquire ^java.util.concurrent.Semaphore permit
-                        (long timeout) java.util.concurrent.TimeUnit/MILLISECONDS))
+      (not (or
+            ;; holding the lock, later requests for this env wait their turn
+            (when (.tryAcquire ^java.util.concurrent.Semaphore permit)
+              (progress/release!)
+              true)
+            (loop []
+              (cond
+                (.tryAcquire ^java.util.concurrent.Semaphore permit
+                             200 java.util.concurrent.TimeUnit/MILLISECONDS) true
+                (or (some-> *job* deref :cancel-at) (> (- (now) asked) timeout)) false
+                :else (recur)))))
       {:error? true
        :text (str "Not started: waited " (- (now) asked) " ms for this environment's eval lock"
                   (when-let [{h :label since :since job :job} @holder]
@@ -719,7 +728,8 @@
                       (swap! phases assoc :prep (- t acquired))
                       (reset! deadline (+ t timeout))
                       (deliver run-start t)
-                      (assoc
+                      (doto
+                       (assoc
                        (with-captured-output*
                         (fn []
                           (let [start (or (sci/find-ns run-ctx ns-sym)
@@ -734,7 +744,9 @@
                         (progress/capped-writer err-w err-dropped))
                        :out (str out-w)
                        :err (str err-w)
-                       :mutators mutators))
+                       :mutators mutators)
+                       ;; still holding the lock, so the next request sees it
+                       (#(when after (after %)))))
                     (finally
                       (reset! deadline Long/MAX_VALUE)
                       (when (realized? run-start)
@@ -965,6 +977,54 @@
            (str "\nSaved by earlier servers (env_load {path, env} restores one):\n"
                 (str/join "\n" earlier))))))
 
+;;;; diagnostics: tool calls in flight, logged to stderr and server.log
+
+;; request id -> {:name :what :started :job}, for list_envs and the log
+(defonce calls (atom {}))
+
+(def ^:private max-log-bytes 1000000)
+
+(defn log!
+  "Writes a timestamped line to stderr, which MCP clients keep in their
+  server logs, and to server.log in the session directory (the previous
+  1 MB kept as server.log.1)."
+  [& parts]
+  (let [line (str "[bb mcp " (.format (java.time.LocalTime/now)
+                                      (java.time.format.DateTimeFormatter/ofPattern "HH:mm:ss"))
+                  "] " (apply str parts))]
+    (try (.println System/err line) (catch Exception _ nil))
+    (try
+      (let [f (session-file "server.log")]
+        (locking calls
+          (when (> (.length f) max-log-bytes)
+            (let [old (io/file (.getParentFile f) "server.log.1")]
+              (.delete old)
+              (.renameTo f old)))
+          (spit f (str line "\n") :append true)))
+      (catch Exception _ nil))))
+
+(defn call-label
+  "A short description of a tool call for the log: its name and the env,
+  path or job it names."
+  [tool-name args]
+  (str tool-name
+       (let [{:keys [env path id name]} args]
+         (cond env (str " (env " env ")")
+               path (str " (" path ")")
+               id (str " (job " id ")")
+               (and name (str/starts-with? tool-name "repl_")) (str " (" name ")")))))
+
+(defn calls-note
+  "The tool calls running now, or nil."
+  []
+  (when-let [cs (seq (sort-by (comp :started val)
+                              (remove #(identical? *job* (:job (val %))) @calls)))]
+    (str "\nTool calls running now:\n"
+         (str/join "\n" (for [[id {:keys [what started job]}] cs
+                              :let [form-at (some-> job deref :form-at)]]
+                          (str "  request " id ": " what ", " (- (now) started) " ms"
+                               (some->> (when form-at (form-at)) (str ", in the form at "))))))))
+
 ;;;; idle environments are dropped; their logs stay on disk for env_load
 
 (def ^:private max-envs 32)
@@ -1056,13 +1116,15 @@
                        :keep? keep?
                        :label (str "env " env-name (when-not keep? ", changes discarded"))
                        :lock (env-lock env-name)
+                       ;; log while the env's lock is held
+                       :after (when keep?
+                                (fn [{:keys [error value]}]
+                                  (log-eval! env-name {:code code :ns start-ns
+                                                       :end-ns (when-not error (:ns value))
+                                                       :file file})
+                                  (when-not error (save-env! env-name))))
                        :on-ns (when (and keep? (nil? ns))
                                 #(swap! envs assoc-in [env-name :ns] %))})]
-    (when (and keep? (:ran? res))
-      (log-eval! env-name {:code code :ns start-ns
-                           :end-ns (when-not (:error? res) (:ns res))
-                           :file file})
-      (when-not (:error? res) (save-env! env-name)))
     (cond-> res
       (and keep? (:ran? res) (not (:error? res)) (not file))
       (add-text (persist-tip env-name code)))))
@@ -1130,13 +1192,15 @@
                :label "fresh environment, discarded"})))
 
 (defn tool-eval-status [{:keys [id wait_ms]}]
+  (progress/release!)
   (if-not id
     (if-let [js (seq (sort-by #(parse-long (key %)) @jobs))]
-      (str/join "\n" (for [[id j] js :let [{:keys [label started finished] :as v} @j]]
-                       (str id ": " label ", " (job-state v) ", "
-                            (- (or finished (now)) started) " ms")))
-      (str "No background jobs. Pass background true to eval, eval_persist, isolated_eval or run_script.\n"
-           (server-note)))
+      (str (str/join "\n" (for [[id j] js :let [{:keys [label started finished] :as v} @j]]
+                            (str id ": " label ", " (job-state v) ", "
+                                 (- (or finished (now)) started) " ms")))
+           (calls-note))
+      (str "No background jobs. Pass background true to eval, eval_persist, isolated_eval or run_script."
+           (calls-note) "\n" (server-note)))
     (if-let [job (@jobs (str id))]
       (let [wait-until (+ (now) (min (or wait_ms 0) 60000))]
         ;; long-poll: return early when the job finishes
@@ -1158,14 +1222,46 @@
                           (when (seq e) (str "\n--- new stderr ---\n" (truncate e))))}))))
       {:error? true :text (str "No job " id ". eval_status without id lists them.")})))
 
+(defn cancel!
+  "Asks the evaluation or process that job (an atom) runs to stop."
+  [job]
+  (swap! job assoc :cancel-at (now))
+  (if-let [cancel! (:cancel! @job)]
+    (cancel!)
+    (some-> (:deadline @job) (reset! 0))))
+
+(defn- env-locked
+  "f, a tool reading an environment, run while holding that environment's
+  lock, so it sees what earlier requests did. It waits up to 10 s."
+  [f]
+  (fn [{:keys [env] :as args}]
+    (let [env-name (or env "default")
+          {:keys [^java.util.concurrent.Semaphore permit holder]} (get @env-locks env-name)]
+      (cond
+        ;; never evaluated in: nothing to wait for
+        (nil? permit) (f args)
+        (.tryAcquire permit 10000 java.util.concurrent.TimeUnit/MILLISECONDS)
+        (try (f args) (finally (.release permit)))
+        :else
+        {:error? true
+         :text (str "Environment " env-name " is busy"
+                    (when-let [{h :label since :since} @holder]
+                      (str " with " h " for " (- (now) since) " ms"))
+                    ". Try again when it finishes, or stop it with eval_cancel"
+                    " (list_envs shows what is running).")}))))
+
+(declare tool-source-in-env)
+
+(defn- tool-source-locked [args]
+  (if (:env args)
+    ((env-locked tool-source-in-env) args)
+    (tool-source-in-env args)))
+
 (defn tool-eval-cancel [{:keys [id]}]
   (if-let [job (@jobs (str id))]
     (if (:result @job)
       (str "Job " id " had already finished.")
-      (do (swap! job assoc :cancel-at (now))
-          (if-let [cancel! (:cancel! @job)]
-            (cancel!)
-            (some-> (:deadline @job) (reset! 0)))
+      (do (cancel! job)
           ;; give it a moment to stop and report
           (tool-eval-status {:id id :wait_ms 3000})))
     {:error? true :text (str "No job " id ".")}))
@@ -1180,7 +1276,8 @@
                                  ")")))
            "No environments yet. eval and eval_persist create \"default\" on first use.")
          (evicted-note)
-         "\n" (server-note))))
+         (calls-note)
+         "\n" (server-note) " Server log: " (.getPath (io/file @session-dir "server.log")) ".")))
 
 ;;;; fiddle log: what eval_persist did, replayable as a script
 
@@ -1748,7 +1845,7 @@
                                :env {:type "string" :description "Environment whose eval_persist log to read"}
                                :timeout_ms {:type "integer" :description "Default 60000"}}
                   :required ["symbol"]}
-    :fn tool-source-in-env}
+    :fn tool-source-locked}
    {:name "list_namespaces"
     :description "Loaded namespaces with their first docstring line."
     :inputSchema {:type "object"
@@ -1823,7 +1920,7 @@
     :description "An environment's eval_persist log, in order: code, namespace and failures."
     :inputSchema {:type "object"
                   :properties {:env {:type "string" :description "Default \"default\""}}}
-    :fn tool-env-history}
+    :fn (env-locked tool-env-history)}
    {:name "export_script"
     :description "Export a runnable script, or preview selected vars, from a named environment. With vars or main, only the code they need, else every successful eval_persist in order. Returns a manifest (selected vars, dependencies, code that runs at load) and the text, or writes path."
     :inputSchema {:type "object"
@@ -1834,7 +1931,7 @@
                                :main {:type "string" :description "Entry function, e.g. \"main\" for (defn main [& args] ...); exports what it needs and ends with (apply main *command-line-args*)"}
                                :vars {:type "array" :items {:type "string"}
                                       :description "Only these vars, with the definitions they use and their requires, e.g. [\"report\" \"app.core/render\"]"}}}
-    :fn tool-export-script}
+    :fn (env-locked tool-export-script)}
    {:name "env_load"
     :description "Load a file, e.g. an edited export, into an environment as one eval_persist."
     :inputSchema {:type "object"

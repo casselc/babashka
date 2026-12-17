@@ -127,6 +127,35 @@
       (catch Throwable e
         (error id -32603 (str "Internal error: " (ex-message e)))))))
 
+(defn- register-call!
+  "Registers a tools/call request in tools/calls, so list_envs shows it and
+  the client can cancel it, before it runs."
+  [{:keys [id params]}]
+  (let [what (tools/call-label (:name params) (:arguments params))]
+    (swap! tools/calls assoc id {:what what :started (System/currentTimeMillis) :job (atom {})})
+    (tools/log! "request " id ": " what " started")))
+
+(defn- tracked-call
+  "Handles a registered tools/call request, logging how it ended."
+  [{:keys [id] :as msg}]
+  (let [{:keys [what started job]} (get @tools/calls id)]
+    (try
+      (let [resp (binding [tools/*job* job] (handle msg))]
+        (tools/log! "request " id ": " what " finished in "
+                    (- (System/currentTimeMillis) started) " ms"
+                    (cond (:error resp) " (protocol error)"
+                          (get-in resp [:result :isError]) " (error result)"))
+        resp)
+      (finally (swap! tools/calls dissoc id)))))
+
+(defn- cancel-request!
+  "Handles notifications/cancelled: stops the request if it still runs."
+  [{:keys [requestId reason]}]
+  (when-let [{:keys [what job]} (get @tools/calls requestId)]
+    (tools/log! "request " requestId ": " what " cancelled by the client"
+                (when reason (str " (" reason ")")))
+    (tools/cancel! job)))
+
 (defn handle-json
   "The JSON response to a JSON-RPC message or batch, or nil when nothing
   needs an answer."
@@ -135,6 +164,9 @@
     (cond
       (= ::parse-error parsed) (json/generate-string (error nil -32700 "Parse error"))
       (sequential? parsed) (some-> (seq (keep handle parsed)) vec json/generate-string)
+      (and (map? parsed) (= "tools/call" (:method parsed)) (contains? parsed :id))
+      (do (register-call! parsed)
+          (json/generate-string (tracked-call parsed)))
       (map? parsed) (some-> (handle parsed) json/generate-string)
       :else (json/generate-string (error nil -32600 "Invalid Request")))))
 
@@ -154,12 +186,51 @@
                            (flush))))]
     (System/setOut System/err)
     (reset! notify (fn [msg] (write! (json/generate-string msg))))
+    ;; a watchdog: calls running long are logged every minute
+    (future
+      (loop []
+        (Thread/sleep 60000)
+        (doseq [[id {:keys [what started job]}] @tools/calls
+                :let [ms (- (System/currentTimeMillis) started)]
+                :when (> ms 60000)]
+          (tools/log! "request " id ": " what " still running after " ms " ms"
+                      (some->> (some-> job deref :form-at (#(%))) (str ", in the form at "))))
+        (recur)))
     (try
       (binding [*out* *err*]
+        ;; Each tools/call runs on its own thread, so a long evaluation never
+        ;; holds up list_envs, eval_status, eval_cancel or a cancel
+        ;; notification behind it.
         (doseq [line (line-seq (BufferedReader. *in*))
                 :when (not (str/blank? line))]
-          (when-let [resp (handle-json line)]
-            (write! resp))))
+          (let [msg (try (json/parse-string line true) (catch Exception _ nil))]
+            (cond
+              (and (map? msg) (= "tools/call" (:method msg)) (contains? msg :id))
+              (let [started (promise)]
+                (register-call! msg)
+                (future
+                  (binding [progress/*started* started]
+                    (write! (json/generate-string
+                             (try (tracked-call msg)
+                                  (catch Throwable e
+                                    (error (:id msg) -32603 (str "Internal error: " (ex-message e)))))))
+                    (deliver started true)))
+                ;; keep requests in order: go on once this one finished or can no
+                ;; longer be overtaken (it holds its env's lock, say), or after 5 s
+                (when (= ::waiting (deref started 5000 ::waiting))
+                  (tools/log! "request " (:id msg) " is still running after 5 s;"
+                              " reading the next request")))
+
+              (and (map? msg) (= "notifications/cancelled" (:method msg)))
+              (cancel-request! (:params msg))
+
+              :else
+              (when-let [resp (handle-json line)]
+                (write! resp))))))
+      ;; input ended: let calls still running answer, up to a minute
+      (let [until (+ (System/currentTimeMillis) 60000)]
+        (while (and (seq @tools/calls) (< (System/currentTimeMillis) until))
+          (Thread/sleep 50)))
       (finally
         (reset! notify nil)
         (System/setOut real-out)))))
@@ -230,6 +301,9 @@ namespaces, Java classes and an eval tool to AI agents.
                  Offer every tool but these. Combined with --tools, the
                  disabled ones are taken out of that list.
   --help         Print this help.
+
+Each tool call is logged to stderr and to server.log under
+<tmp>/bb-mcp/<session>/; list_envs shows that path and the calls running.
 
 Tools: " (str/join ", " tool-names)))
 
