@@ -56,7 +56,8 @@
       (is (every? (set (map :name (-> (rs 2) :result :tools)))
                   ["search" "apropos" "find_doc" "doc" "source" "list_namespaces"
                    "ns_publics" "list_classes" "complete" "eval" "eval_persist"
-                   "isolated_eval" "list_envs" "about"])))
+                   "isolated_eval" "list_envs" "env_history" "eject" "env_load"
+                   "about"])))
     (testing "doc and search"
       (is (str/includes? (text (rs 3)) "clojure.string/join"))
       (is (str/includes? (text (rs 4)) "babashka.fs/glob")))
@@ -75,8 +76,8 @@
       (is (true? (-> (rs 14) :result :isError)))
       (is (str/includes? (text (rs 14)) ":babashka/exit")))
     (testing "list_envs, search hints and about"
-      (is (str/includes? (text (rs 15)) "default (ns user)"))
-      (is (str/includes? (text (rs 15)) "other (ns user)"))
+      (is (str/includes? (text (rs 15)) "default (ns user, "))
+      (is (str/includes? (text (rs 15)) "other (ns user, "))
       (is (str/includes? (text (rs 16)) "Jsoup"))
       (is (str/includes? (text (rs 17)) "babashka")))
     (testing "discarded evals restore atoms and multimethods, protect built-ins"
@@ -90,3 +91,57 @@
       (is (str/includes? (text (rs 8)) "java.time.LocalDate")))
     (testing "unknown method"
       (is (= -32601 (-> (rs 9) :error :code))))))
+
+(deftest mcp-fiddle-log-test
+  (let [dir (str (java.nio.file.Files/createTempDirectory
+                  "bb-mcp" (make-array java.nio.file.attribute.FileAttribute 0)))
+        script (str dir "/fiddle.clj")
+        rs (mcp (call 1 "eval_persist" {:code "(require '[clojure.string :as str])\n(defn greet [n] (str \"hi \" n))" :env "f"})
+                (call 2 "eval_persist" {:code "(greet \"a\")" :env "f"})
+                (call 3 "eval_persist" {:code "(defn greet [n] (str/upper-case (str \"hello \" n)))" :env "f"})
+                (call 4 "eval_persist" {:code "(/ 1 0)" :env "f"})
+                (call 5 "eval" {:code "(def discarded 1)" :env "f"})
+                (call 6 "eval_persist" {:code "(ns app.core)\n(defmulti kind identity)\n(defmethod kind 1 [_] :one)" :env "f"})
+                (call 7 "eval_persist" {:code "(defmethod kind 1 [_] :uno)" :env "f"})
+                (call 8 "eval_persist" {:code "(def y 2)" :env "f" :ns "user"})
+                (call 9 "eval_persist" {:code "(println (user/greet \"done\") (kind 1) user/y)" :env "f"})
+                (call 10 "env_history" {:env "f"})
+                (call 11 "eject" {:env "f"})
+                (call 12 "eject" {:env "f" :path script :last_def_only true})
+                (call 13 "eject" {:env "f" :path script})
+                (call 14 "env_load" {:env "g" :path script})
+                (call 15 "eval_persist" {:env "g" :code "[(str *ns*) (kind 1) (user/greet 1)]"})
+                (call 16 "env_load" {:env "g" :path script})
+                (call 17 "env_history" {:env "g"})
+                (call 18 "eject" {:env "nope"}))]
+    (testing "env_history lists eval_persist calls, marks failures, skips eval"
+      (let [t (text (rs 10))]
+        (is (str/includes? t "[4] ns user FAILED"))
+        (is (str/includes? t "[5] ns user -> app.core"))
+        (is (str/includes? t "[7] ns user\n(def y 2)"))
+        (is (not (str/includes? t "discarded")))))
+    (testing "eject returns a script with in-ns where the namespace changed"
+      (let [t (text (rs 11))]
+        (is (str/starts-with? t "#!/usr/bin/env bb"))
+        (is (str/includes? t "(defn greet [n] (str \"hi \" n))"))
+        (is (not (str/includes? t "(/ 1 0)")))
+        (is (str/includes? t "(in-ns 'user)\n(def y 2)"))
+        (is (str/includes? t "(in-ns 'app.core)\n(println"))))
+    (testing "last_def_only keeps the final draft where the first one was"
+      (is (str/includes? (text (rs 12)) "superseded"))
+      (let [s (slurp script)]
+        (is (not (str/includes? s "\"hi \"")))
+        (is (< (str/index-of s "str/upper-case") (str/index-of s "(greet \"a\")")))
+        (is (not (str/includes? s ":one")))
+        (is (str/includes? s ":uno"))))
+    (testing "eject does not overwrite without overwrite=true"
+      (is (true? (-> (rs 13) :result :isError))))
+    (testing "the ejected script runs with bb"
+      (is (str/includes? (test-utils/bb nil script) "HELLO DONE :uno 2")))
+    (testing "env_load starts an environment from a file"
+      (is (str/includes? (text (rs 14)) "HELLO DONE :uno 2"))
+      (is (str/includes? (text (rs 15)) "[\"app.core\" :uno \"HELLO 1\"]"))
+      (is (true? (-> (rs 16) :result :isError)))
+      (is (str/includes? (text (rs 17)) "loaded from")))
+    (testing "eject of an environment without a log is an error"
+      (is (true? (-> (rs 18) :result :isError))))))
