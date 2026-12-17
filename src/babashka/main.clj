@@ -140,6 +140,7 @@
      "repl"
      "socket-repl"
      "nrepl-server"
+     "mcp"
      "describe"
      "print-deps"
      "prepare") true
@@ -222,6 +223,12 @@ REPL:
   repl --connect [addr] Connect to an nREPL server. Reads .nrepl-port by default. With -e <expr>, evaluate and exit.
   socket-repl  [addr]  Start a socket REPL. Address defaults to localhost:1666.
   nrepl-server [addr]  Start nREPL server. Address defaults to localhost:1667.
+
+MCP:
+
+  mcp [--http [addr]]  Start a Model Context Protocol server that lets AI agents search
+                       bb's docs, namespaces and classes and evaluate code. Speaks stdio,
+                       or Streamable HTTP at addr/mcp (default localhost:1668) with --http.
 
 Tasks:
 
@@ -374,6 +381,19 @@ Use bb run --help to show this help output.
 
 (defn start-socket-repl! [address ctx]
   (socket-repl/start-repl! address ctx))
+
+(defn start-mcp!
+  "Runs the MCP server, bundled as source in babashka.mcp.server, until
+  stdin closes (stdio) or forever (--http)."
+  [ctx args]
+  (sci/eval-form ctx '(require 'babashka.mcp.server))
+  (let [opts {:ctx ctx
+              :about (fn []
+                       (str (with-out-str (print-describe))
+                            "\n;; built-in libraries (bb print-deps)\n"
+                            (with-out-str (print-deps/print-deps "deps"))))}]
+    (sci/eval-form ctx (list 'babashka.mcp.server/start!
+                             (list 'quote opts) (list 'quote args)))))
 
 (defn start-nrepl! [address]
   (let [opts (nrepl-server/parse-opt address)
@@ -735,6 +755,9 @@ Use bb run --help to show this help output.
             (recur options
                    (assoc opts-map
                           :nrepl (or opt "1667"))))
+          ("--mcp")
+          (assoc opts-map :mcp true
+                 :command-line-args (next options))
           ("--eval", "-e")
           (let [options (next options)
                 opts-map (assoc opts-map :prn true)]
@@ -968,7 +991,9 @@ Use bb run --help to show this help output.
         ;; the inspector's engine, patched; a cider-nrepl jar brings orchard
         (str/starts-with? n "orchard.")
         ;; the debugger, patched
-        (str/starts-with? n "cider.nrepl."))))
+        (str/starts-with? n "cider.nrepl.")
+        ;; the MCP server behind `bb mcp`
+        (str/starts-with? n "babashka.mcp."))))
 
 (defn- bundled-source
   "The bundled source of namespace, or nil. The image holds each file
@@ -1005,7 +1030,7 @@ Use bb run --help to show this help output.
       (let [{:keys [shell-in edn-in shell-out edn-out
                     file command-line-args
                     expressions stream? init
-                    repl socket-repl nrepl
+                    repl socket-repl nrepl mcp
                     debug classpath force?
                     main uberscript
                     jar uberjar clojure
@@ -1205,6 +1230,7 @@ Use bb run --help to show this help output.
                                   [(repl/start-connected-repl! sci-ctx target) 0])
                                 [(repl/start-repl! sci-ctx) 0]))
                        nrepl [(start-nrepl! nrepl) 0]
+                       mcp [(start-mcp! sci-ctx command-line-args) 0]
                        uberjar [nil 0]
                        list-tasks [(tasks/list-tasks sci-ctx) 0]
                        print-deps [(print-deps/print-deps (:print-deps-format cli-opts)) 0]
