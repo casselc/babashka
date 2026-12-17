@@ -25,6 +25,11 @@
        " faster than your training data, so check here before relying on memory."
        " Start with search; eval to try code. Evals fix unbalanced delimiters"
        " from the indentation and show what they ran.\n\n"
+       "Building a script, in one environment: eval_persist {env: \"hn\", code:"
+       " defns}, redefining only what changed; test with eval {env: \"hn\"};"
+       " preview with export_script {env: \"hn\", vars: [\"make-report\"]};"
+       " write with export_script {env: \"hn\", main: \"main\", path:"
+       " \"report.clj\"}; check with run_script.\n\n"
        "Built in, never add to :deps: JSON cheshire.core, XML clojure.data.xml,"
        " YAML clj-yaml.core (YAML 1.1), CSV clojure.data.csv, HTML parsing"
        " org.jsoup.Jsoup, HTML generation hiccup2.core, templates selmer.parser,"
@@ -202,7 +207,7 @@
 
 (def ^:private usage
   (str "Usage: bb mcp [--http [addr]] [--allow-remote-repl] [--no-repair]
-              [--tools names] [--disable-tools names]
+              [--no-hints] [--tools names] [--disable-tools names]
 
 Starts a Model Context Protocol server that exposes babashka's docs,
 namespaces, Java classes and an eval tool to AI agents.
@@ -216,6 +221,7 @@ namespaces, Java classes and an eval tool to AI agents.
                  localhost.
   --no-repair    Report code with unbalanced delimiters as a read error
                  instead of repairing it from its indentation.
+  --no-hints     Leave out the one-time tips some results end with.
   --tools a,b    Offer only these tools (comma-separated names).
   --disable-tools c,d
                  Offer every tool but these. Combined with --tools, the
@@ -264,6 +270,8 @@ Tools: " (str/join ", " tool-names)))
                    (recur (rest args) (assoc opts :http "1668")))
         "--no-repair" (do (reset! repair/enabled? false)
                           (recur (rest args) opts))
+        "--no-hints" (do (reset! tools/hints? false)
+                         (recur (rest args) opts))
         "--allow-remote-repl" (do (swap! repl/config assoc :allow-remote? true)
                                   (recur (rest args) opts))
         ("--tools" "--disable-tools")

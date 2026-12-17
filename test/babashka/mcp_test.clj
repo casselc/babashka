@@ -56,7 +56,7 @@
       (is (every? (set (map :name (-> (rs 2) :result :tools)))
                   ["search" "apropos" "find_doc" "doc" "source" "list_namespaces"
                    "ns_publics" "list_classes" "complete" "eval" "eval_persist"
-                   "isolated_eval" "list_envs" "env_history" "eject" "env_load"
+                   "isolated_eval" "list_envs" "env_history" "export_script" "env_load"
                    "about"])))
     (testing "doc and search"
       (is (str/includes? (text (rs 3)) "clojure.string/join"))
@@ -106,21 +106,21 @@
                 (call 8 "eval_persist" {:code "(def y 2)" :env "f" :ns "user"})
                 (call 9 "eval_persist" {:code "(println (user/greet \"done\") (kind 1) user/y)" :env "f"})
                 (call 10 "env_history" {:env "f"})
-                (call 11 "eject" {:env "f"})
-                (call 12 "eject" {:env "f" :path script :last_def_only true})
-                (call 13 "eject" {:env "f" :path script})
+                (call 11 "export_script" {:env "f"})
+                (call 12 "export_script" {:env "f" :path script :last_def_only true})
+                (call 13 "export_script" {:env "f" :path script})
                 (call 14 "env_load" {:env "g" :path script})
                 (call 15 "eval_persist" {:env "g" :code "[(str *ns*) (kind 1) (user/greet 1)]"})
                 (call 16 "env_load" {:env "g" :path script})
                 (call 17 "env_history" {:env "g"})
-                (call 18 "eject" {:env "nope"}))]
+                (call 18 "export_script" {:env "nope"}))]
     (testing "env_history lists eval_persist calls, marks failures, skips eval"
       (let [t (text (rs 10))]
         (is (str/includes? t "[4] ns user FAILED"))
         (is (str/includes? t "[5] ns user -> app.core"))
         (is (str/includes? t "[7] ns user\n(def y 2)"))
         (is (not (str/includes? t "discarded")))))
-    (testing "eject returns a script with in-ns where the namespace changed"
+    (testing "export_script returns a script with in-ns where the namespace changed"
       (let [t (text (rs 11))]
         (is (str/starts-with? t "#!/usr/bin/env bb"))
         (is (str/includes? t "(defn greet [n] (str \"hi \" n))"))
@@ -134,19 +134,19 @@
         (is (< (str/index-of s "str/upper-case") (str/index-of s "(greet \"a\")")))
         (is (not (str/includes? s ":one")))
         (is (str/includes? s ":uno"))))
-    (testing "eject does not overwrite without overwrite=true"
+    (testing "export_script does not overwrite without overwrite=true"
       (is (true? (-> (rs 13) :result :isError))))
-    (testing "the ejected script runs with bb"
+    (testing "the exported script runs with bb"
       (is (str/includes? (test-utils/bb nil script) "HELLO DONE :uno 2")))
     (testing "env_load starts an environment from a file"
       (is (str/includes? (text (rs 14)) "HELLO DONE :uno 2"))
       (is (str/includes? (text (rs 15)) "[\"app.core\" :uno \"HELLO 1\"]"))
       (is (true? (-> (rs 16) :result :isError)))
       (is (str/includes? (text (rs 17)) "loaded from")))
-    (testing "eject of an environment without a log is an error"
+    (testing "export_script of an environment without a log is an error"
       (is (true? (-> (rs 18) :result :isError))))))
 
-(deftest mcp-eject-selected-vars-test
+(deftest mcp-export-selected-vars-test
   (let [dir (str (java.nio.file.Files/createTempDirectory
                   "bb-mcp" (make-array java.nio.file.attribute.FileAttribute 0)))
         script (str dir "/selected.clj")
@@ -159,11 +159,11 @@
                 (call 6 "eval_persist" {:code "(defn even2? [n] (if (zero? n) true (odd2? (dec n))))" :env "x"})
                 (call 7 "eval_persist" {:env "sel" :code "(declare odd2?) (defn even2? [n] (if (zero? n) true (odd2? (dec n)))) (defn odd2? [n] (if (zero? n) false (even2? (dec n))))"})
                 (call 8 "eval_persist" {:env "sel" :code "(defn report [xs] (mapv #(vector (title %) (even2? (count %))) xs))\n(def big-probe (report [\"Ab\"]))\n(defrecord P [a])\n(defn mk [] (->P (fmt {:k :a})))\n(defn unused [] 1)"})
-                (call 9 "eject" {:env "sel" :vars ["report" "app.core/mk"] :path script})
-                (call 10 "eject" {:env "sel" :vars ["nope"]})
+                (call 9 "export_script" {:env "sel" :vars ["report" "app.core/mk"] :path script})
+                (call 10 "export_script" {:env "sel" :vars ["nope"]})
                 (call 11 "eval_persist" {:env "sel" :code "(defn main [& args] (println (report args)))"})
-                (call 12 "eject" {:env "sel" :main "main"})
-                (call 13 "eject" {:env "sel" :main "main" :path main-script})
+                (call 12 "export_script" {:env "sel" :main "main"})
+                (call 13 "export_script" {:env "sel" :main "main" :path main-script})
                 (call 14 "env_load" {:env "sel2" :path main-script})
                 (call 15 "source" {:symbol "title" :env "sel"})
                 (call 16 "source" {:symbol "app.core/title" :env "sel"})

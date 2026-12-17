@@ -1,6 +1,6 @@
 (ns babashka.mcp.script
   "The run_script tool: runs a file in a fresh bb process, the way a human
-  would run what eject wrote."
+  would run what export_script wrote."
   (:require [babashka.mcp.progress :as progress]
             [babashka.mcp.tools :as tools]
             [babashka.process :as p]
@@ -84,7 +84,7 @@
 
 (def tools
   [{:name "run_script"
-    :description "Run a script file in a fresh bb process, e.g. one eject wrote. Returns the exit code, stdout and stderr."
+    :description "Run a script file in a fresh bb process, e.g. one export_script wrote. Returns the exit code, stdout and stderr."
     :inputSchema {:type "object"
                   :properties {:path {:type "string" :description "Relative to the server's working directory"}
                                :args {:type "array" :items {:type "string"}}

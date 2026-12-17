@@ -19,6 +19,7 @@ A preview of the next release can be installed from
 - `bb mcp`: `repl_connect`, `repl_eval`, `repl_list` and `repl_disconnect` tools attach to running nREPL servers (bb, JVM Clojure, shadow-cljs and others) or prepl servers by name, so an agent can evaluate code in the process where the work lives
 - `bb mcp --tools a,b` and `--disable-tools c,d` choose which tools the server offers
 - `bb mcp`: eval tools repair unbalanced delimiters from the code's indentation (parinfer indent mode, vendored from parinferish) and show what ran; `--no-repair` turns this off. Timeouts say how long was spent waiting for the eval lock, preparing and running
+- `bb mcp`: some results end with a one-time tip per environment: after a few `eval_persist` calls (try `export_script {vars}`), when one redefines a var (`source {env}` shows the current one), and after `export_script` writes a file (`run_script`). `--no-hints` turns them off.
 - `bb mcp`: `run_script` runs a file in a fresh bb process and returns its exit code, stdout and stderr; a timeout names the top-level form that was running
 - `bb mcp`: over stdio, `eval`, `eval_persist`, `isolated_eval` and `repl_eval` send MCP progress notifications each second (elapsed time, current form, new output) when the client passes a progressToken; a timeout returns the output printed so far
 - `bb mcp`: `background: true` on `eval`, `eval_persist` and `isolated_eval` returns a job id at once; `eval_status` shows output so far, the current form and elapsed time (or the result), and `eval_cancel` stops the job

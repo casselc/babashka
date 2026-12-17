@@ -99,3 +99,32 @@
     (is (str/includes? (text (rs 2)) ":slice 2"))
     (is (str/includes? (text (rs 4)) "cancelled"))
     (is (str/includes? (text (rs 5)) "timed out"))))
+
+(deftest hints-test
+  (let [msgs [(call 1 "eval_persist" {:env "h" :code "(defn f [] 1)"})
+              (call 2 "eval_persist" {:env "h" :code "(defn f [] 2)"})
+              (call 3 "eval_persist" {:env "h" :code "(defn g [] (f))"})
+              (call 4 "eval_persist" {:env "h" :code "(defn f [] 3)"})
+              (call 5 "eval_persist" {:env "h" :code "(def x 1)"})]
+        rs (apply mcp msgs)]
+    (testing "a redefinition points to source with the env"
+      (is (str/includes? (text (rs 2)) "tip: source {symbol: \"f\", env: \"h\"}")))
+    (testing "the third call suggests export_script"
+      (is (str/includes? (text (rs 3)) "tip: export_script")))
+    (testing "each tip shows once per environment"
+      (is (not (str/includes? (text (rs 1)) "tip:")))
+      (is (not (str/includes? (text (rs 4)) "tip:")))
+      (is (not (str/includes? (text (rs 5)) "tip:")))))
+  (testing "export_script with a path suggests run_script"
+    (let [f (java.io.File/createTempFile "bb-mcp-hint" ".clj")
+          rs (mcp (call 1 "eval_persist" {:env "h" :code "(defn f [] 1)"})
+                  (call 2 "export_script" {:env "h" :path (str f) :overwrite true}))]
+      (.delete f)
+      (is (str/includes? (text (rs 2)) "tip: run_script"))))
+  (testing "--no-hints turns tips off"
+    (let [out (tu/bb (str/join "\n" (map json/generate-string
+                                          [(call 1 "eval_persist" {:code "(defn f [] 1)"})
+                                           (call 2 "eval_persist" {:code "(defn f [] 2)"})]))
+                     "mcp" "--no-hints")]
+      (is (str/includes? out "#'user/f"))
+      (is (not (str/includes? out "tip:"))))))

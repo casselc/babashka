@@ -792,6 +792,42 @@
   [env-name entry]
   (swap! envs update-in [env-name :log] (fnil conj []) entry))
 
+;;;; one-time tips appended to results
+
+(defonce hints? (atom true))
+
+(defn- tip!
+  "Returns tip text the first time tip k comes up in env-name, else nil."
+  [env-name k text]
+  (when (and @hints? (not (contains? (get-in @envs [env-name :tips]) k)))
+    (swap! envs update-in [env-name :tips] (fnil conj #{}) k)
+    (str "\ntip: " text)))
+
+(defn- def-names-in
+  "Names that top-level def-like forms in code define (a cheap regex scan)."
+  [code]
+  (set (map second (re-seq #"\(\s*def(?:n-?|macro|multi|once|)\s+(?:\^\S+\s+)*([^\s()\[\]{}\"]+)" (or code "")))))
+
+(defn- persist-tip [env-name code]
+  (let [earlier (butlast (filter :end-ns (get-in @envs [env-name :log])))
+        redefined (when (seq earlier)
+                    (seq (filter (set (mapcat (comp def-names-in :code) earlier))
+                                 (def-names-in code))))]
+    (cond
+      redefined
+      (tip! env-name :source
+            (str "source {symbol: " (pr-str (first redefined)) ", env: " (pr-str env-name)
+                 "} shows the current definition, not the first one."))
+      (>= (count earlier) 2)
+      (tip! env-name :export
+            "export_script {vars: [...]} previews just the code those vars need; add main and path to write a runnable script."))))
+
+(defn- add-text [res s]
+  (cond (nil? s) res
+        (string? res) (str res s)
+        (map? res) (update res :text str s)
+        :else res))
+
 (defn- eval-in-env [{:keys [code env ns timeout_ms]} keep? & [{:keys [file]}]]
   (let [fix (when-not file (repair/repair code))
         code (or (:code fix) code)
@@ -812,7 +848,9 @@
       (log-eval! env-name {:code code :ns start-ns
                            :end-ns (when-not (:error? res) (:ns res))
                            :file file}))
-    res))
+    (cond-> res
+      (and keep? (:ran? res) (not (:error? res)) (not file))
+      (add-text (persist-tip env-name code)))))
 
 ;;;; background jobs: an eval that returns at once and is polled
 
@@ -928,7 +966,7 @@
 (defn tool-env-history [{:keys [env]}]
   (let [env-name (or env "default")
         log (log-of env-name)]
-    (str "Fiddle log of environment " env-name ", oldest first. eject writes the"
+    (str "Fiddle log of environment " env-name ", oldest first. export_script writes the"
          " successful entries as a script; failed ones are left out, though forms"
          " before the failure did take effect.\n\n"
          (str/join "\n\n"
@@ -941,15 +979,15 @@
                            "\n" (str/trim code)))
                     log)))))
 
-(def ^:private eject-marker ";; Ejected from a bb mcp environment")
+(def ^:private export-marker ";; Exported from a bb mcp environment")
 
 (defn- strip-script-header
-  "code without a shebang line and the header eject writes, so loading an
-  ejected script and ejecting it again does not stack headers."
+  "code without a shebang line and the header export_script writes, so loading an
+  exported script and exporting it again does not stack headers."
   [code]
   (let [lines (str/split-lines code)
         lines (if (some-> (first lines) (str/starts-with? "#!")) (rest lines) lines)
-        lines (if (some-> (first lines) (str/starts-with? eject-marker))
+        lines (if (some-> (first lines) (str/starts-with? export-marker))
                 (rest (drop-while #(str/starts-with? % ";;") lines))
                 lines)]
     (str/join "\n" lines)))
@@ -1081,7 +1119,7 @@
 
 (defn- script-text [env-name entries summary]
   (let [lines (transient [(str "#!/usr/bin/env bb")
-                          (str eject-marker " (" (pr-str env-name) ") on "
+                          (str export-marker " (" (pr-str env-name) ") on "
                                (java.time.LocalDate/now) ".")
                           (str ";; " summary)
                           ";; Run it with: bb <this file>"
@@ -1250,12 +1288,12 @@
           (or (env-source "default" symbol) res)
           res))))
 
-(defn tool-eject [{:keys [env path last_def_only overwrite vars main]}]
+(defn tool-export-script [{:keys [env path last_def_only overwrite vars main]}]
   (let [env-name (or env "default")
         vars (cond-> (vec vars) (and main (not (some #{main} vars))) (conj main))
         entries (filter :end-ns (log-of env-name))
         _ (when (empty? entries)
-            (throw (ex-info (str "Environment " env-name " has no successful eval_persist calls to eject.") {})))
+            (throw (ex-info (str "Environment " env-name " has no successful eval_persist calls to export.") {})))
         [entries summary]
         (cond
           (seq vars)
@@ -1300,7 +1338,10 @@
                    " (working directory " (System/getProperty "user.dir") "). " summary
                    " Run it with: bb " (.getPath f)
                    "\nThe environment is unchanged. Remember that eval discards REPL state but"
-                   " not side effects such as files it wrote.")))))))
+                   " not side effects such as files it wrote."
+                   (tip! env-name :run-script
+                         (str "run_script {path: " (pr-str (.getAbsolutePath f))
+                              "} runs it in a fresh bb process to check it.")))))))))
 
 (defn tool-env-load [{:keys [env path replace timeout_ms]}]
   (let [env-name (or env "default")
@@ -1398,7 +1439,7 @@
                   :required ["code"]}
     :fn tool-eval}
    {:name "eval_persist"
-    :description "Run code and keep its changes in a named environment, REPL style, logging it for eject. Environments are isolated. Lookup tools other than source don't see their definitions: eval (doc my-fn) instead. Script workflow in one env: eval_persist (defn fetch ...) and (defn main ...); to change one, read it with source {symbol: \"fetch\", env}, eval_persist the new defn, check with eval so checks stay out of the export, preview with eject {vars: [\"fetch\"]}, write with eject {main: \"main\", path: \"report.clj\"}, test with run_script. After editing the file, env_load {path, env, replace: true}."
+    :description "Run code and keep its changes in a named environment, REPL style, logged for export_script. Environments are isolated; lookup tools other than source don't see them: eval (doc my-fn). Check with eval so checks stay out of the export."
     :inputSchema {:type "object"
                   :properties {:code {:type "string" :description "Forms; the last value is returned"}
                                :env {:type "string" :description "Default \"default\""}
@@ -1437,8 +1478,8 @@
     :inputSchema {:type "object"
                   :properties {:env {:type "string" :description "Default \"default\""}}}
     :fn tool-env-history}
-   {:name "eject"
-    :description "Export an environment's logged eval_persist calls as a runnable bb script: returns the text, or writes path. Side effects are kept, so review it. main or vars export just the code a program needs: preview without path, then write."
+   {:name "export_script"
+    :description "Export a runnable script, or preview selected vars, from a named environment. With vars or main, only the code they need, else every successful eval_persist in order. Returns the text, or writes path. Side effects are kept, so review it."
     :inputSchema {:type "object"
                   :properties {:env {:type "string" :description "Default \"default\""}
                                :path {:type "string" :description "File to write, relative to the server's working directory"}
@@ -1447,9 +1488,9 @@
                                :main {:type "string" :description "Entry function, e.g. \"main\"; exports what it needs and ends with (apply main *command-line-args*) when run as a script"}
                                :vars {:type "array" :items {:type "string"}
                                       :description "Only these vars, with the definitions they use and their requires, e.g. [\"report\" \"app.core/render\"]"}}}
-    :fn tool-eject}
+    :fn tool-export-script}
    {:name "env_load"
-    :description "Load a file into an environment as one eval_persist call, e.g. an edited eject script."
+    :description "Load a file, e.g. an edited export, into an environment as one eval_persist."
     :inputSchema {:type "object"
                   :properties {:path {:type "string" :description "Relative to the server's working directory"}
                                :env {:type "string" :description "Default \"default\""}
