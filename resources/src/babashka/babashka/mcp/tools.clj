@@ -1092,11 +1092,14 @@
         order @order
         included (set (map :pos order))
         included-vars (set (for [[q f] definer :when (included (:pos f))] q))
+        ;; a defmethod or extension belongs to its multimethod or protocol:
+        ;; the second element, or for extend-type any protocol named at top level
         extensions (filter (fn [f]
-                             (let [hn (some-> (first (form-parts (:node f))) sym-of name)]
+                             (let [[head target & more] (form-parts (:node f))
+                                   hn (some-> (sym-of head) name)
+                                   targets (keep sym-of (if (= "extend-type" hn) more [target]))]
                                (and (extending-heads hn)
-                                    (some included-vars
-                                          (resolve-in-env ctx (:ns f) (form-symbols* (:node f)))))))
+                                    (some included-vars (resolve-in-env ctx (:ns f) targets)))))
                            code-forms)
         ;; the last defmethod per dispatch value only
         extensions (sort-by :pos (vals (reduce (fn [m f] (assoc m (or (:key f) (:pos f)) f)) {} extensions)))
@@ -1122,8 +1125,9 @@
        {:code (or (:declare f) (node/string (:node f))) :ns (:ns f) :end-ns (:end-ns f)})
      missing]))
 
-(defn tool-eject [{:keys [env path last_def_only overwrite vars]}]
+(defn tool-eject [{:keys [env path last_def_only overwrite vars main]}]
   (let [env-name (or env "default")
+        vars (cond-> (vec vars) (and main (not (some #{main} vars))) (conj main))
         entries (filter :end-ns (log-of env-name))
         _ (when (empty? entries)
             (throw (ex-info (str "Environment " env-name " has no successful eval_persist calls to eject.") {})))
@@ -1135,8 +1139,20 @@
             (when missing
               (throw (ex-info (str "No definition in the log of environment " env-name
                                    " for: " (str/join ", " missing) ".") {})))
-            [forms (str "The final definitions of " (str/join ", " vars)
-                        " and what they depend on (" (count forms) " forms).")])
+            (let [main-sym (when main
+                             (or (first (resolve-in-env ctx ns [(symbol main)]))
+                                 (symbol main)))
+                  ;; runs when bb runs the file, not when env_load or load-file loads it
+                  entry (when main-sym
+                          {:code (str "(when (= *file* (System/getProperty \"babashka.file\"))\n"
+                                      "  (apply " (name main-sym) " *command-line-args*))")
+                           :ns (symbol (namespace main-sym))
+                           :end-ns (symbol (namespace main-sym))})]
+              [(cond-> (vec forms) entry (conj entry))
+               (str "The final definitions of " (str/join ", " vars)
+                    " and what they depend on (" (count forms) " forms)."
+                    (when main-sym (str " Running the file calls " main-sym
+                                        " with the command line arguments.")))]))
 
           last_def_only
           (let [[es dropped] (keep-last-defs entries)]
@@ -1147,7 +1163,8 @@
           :else [entries (str (count entries) " evaluations, replayed in order.")])
         text (script-text env-name entries summary)]
     (if-not path
-      text
+      (str text "\n;; --- preview only, nothing written. Pass path to write it; a relative"
+           " path resolves against " (System/getProperty "user.dir") " ---")
       (let [f (io/file path)]
         (if (and (.exists f) (not overwrite))
           {:error? true
@@ -1155,7 +1172,10 @@
           (do (some-> (.getAbsoluteFile f) .getParentFile .mkdirs)
               (spit f text)
               (str "Wrote " (count (str/split-lines text)) " lines to " (.getAbsolutePath f)
-                   ". " summary " Run it with: bb " (.getPath f))))))))
+                   " (working directory " (System/getProperty "user.dir") "). " summary
+                   " Run it with: bb " (.getPath f)
+                   "\nThe environment is unchanged. Remember that eval discards REPL state but"
+                   " not side effects such as files it wrote.")))))))
 
 (defn tool-env-load [{:keys [env path replace timeout_ms]}]
   (let [env-name (or env "default")
@@ -1251,7 +1271,7 @@
                   :required ["code"]}
     :fn tool-eval}
    {:name "eval_persist"
-    :description "Run code and keep its changes in a named environment, REPL style, logging it for eject. Environments are isolated. Lookup tools don't see their definitions: eval (doc my-fn) instead."
+    :description "Run code and keep its changes in a named environment, REPL style, logging it for eject. Environments are isolated. Lookup tools don't see their definitions: eval (doc my-fn) instead. Script recipe: redefine functions in place here, test with eval (kept out of the log), preview eject with main or vars, then eject with path."
     :inputSchema {:type "object"
                   :properties {:code {:type "string" :description "Forms; the last value is returned"}
                                :env {:type "string" :description "Default \"default\""}
@@ -1277,12 +1297,13 @@
                   :properties {:env {:type "string" :description "Default \"default\""}}}
     :fn tool-env-history}
    {:name "eject"
-    :description "Export an environment's logged eval_persist calls as a runnable bb script: returns the text, or writes path. Side effects are kept, so review it; vars exports just the code chosen vars need."
+    :description "Export an environment's logged eval_persist calls as a runnable bb script: returns the text, or writes path. Side effects are kept, so review it. main or vars export just the code a program needs: preview without path, then write."
     :inputSchema {:type "object"
                   :properties {:env {:type "string" :description "Default \"default\""}
                                :path {:type "string" :description "File to write, relative to the server's working directory"}
                                :last_def_only {:type "boolean" :description "Keep only the last definition of each var (best effort)"}
                                :overwrite {:type "boolean" :description "Replace an existing file (default false)"}
+                               :main {:type "string" :description "Entry function, e.g. \"main\"; exports what it needs and ends with (apply main *command-line-args*) when run as a script"}
                                :vars {:type "array" :items {:type "string"}
                                       :description "Only these vars, with the definitions they use and their requires, e.g. [\"report\" \"app.core/render\"]"}}}
     :fn tool-eject}

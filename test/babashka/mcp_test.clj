@@ -150,6 +150,7 @@
   (let [dir (str (java.nio.file.Files/createTempDirectory
                   "bb-mcp" (make-array java.nio.file.attribute.FileAttribute 0)))
         script (str dir "/selected.clj")
+        main-script (str dir "/main.clj")
         rs (mcp (call 1 "eval_persist" {:env "sel" :code "(ns app.util (:require [clojure.string :as str]))\n(defn slug [s] (str/lower-case s))\n(def junk (range 3))"})
                 (call 2 "eval_persist" {:env "sel" :code "(ns app.core (:require [app.util :as u]))\n(defn title [s] (str \"# \" s))"})
                 (call 3 "eval_persist" {:env "sel" :code "(title \"probe\")"})
@@ -159,7 +160,11 @@
                 (call 7 "eval_persist" {:env "sel" :code "(declare odd2?) (defn even2? [n] (if (zero? n) true (odd2? (dec n)))) (defn odd2? [n] (if (zero? n) false (even2? (dec n))))"})
                 (call 8 "eval_persist" {:env "sel" :code "(defn report [xs] (mapv #(vector (title %) (even2? (count %))) xs))\n(def big-probe (report [\"Ab\"]))\n(defrecord P [a])\n(defn mk [] (->P (fmt {:k :a})))\n(defn unused [] 1)"})
                 (call 9 "eject" {:env "sel" :vars ["report" "app.core/mk"] :path script})
-                (call 10 "eject" {:env "sel" :vars ["nope"]}))]
+                (call 10 "eject" {:env "sel" :vars ["nope"]})
+                (call 11 "eval_persist" {:env "sel" :code "(defn main [& args] (println (report args)))"})
+                (call 12 "eject" {:env "sel" :main "main"})
+                (call 13 "eject" {:env "sel" :main "main" :path main-script})
+                (call 14 "env_load" {:env "sel2" :path main-script}))]
     (testing "only the selected vars, their final drafts and their dependencies"
       (is (not (-> (rs 9) :result :isError)) (text (rs 9)))
       (let [s (slurp script)]
@@ -177,4 +182,13 @@
                          "[[\"## ab\" true] [\"## c\" false]] \"## aa\"")))
     (testing "an unknown var is an error"
       (is (true? (-> (rs 10) :result :isError)))
-      (is (str/includes? (text (rs 10)) "nope")))))
+      (is (str/includes? (text (rs 10)) "nope")))
+    (testing "main exports an entry point that runs only when bb runs the file"
+      (is (str/includes? (text (rs 12)) "(apply main *command-line-args*)"))
+      (is (str/includes? (text (rs 12)) "preview only"))
+      (is (not (str/includes? (text (rs 12)) "defn mk")))
+      (is (not (str/includes? (text (rs 12)) "defmethod")) "no defmethods of multis main does not use")
+      (is (str/includes? (text (rs 13)) "working directory"))
+      (is (str/includes? (test-utils/bb nil main-script "Ab" "C")
+                         "[[## ab true] [## c false]]"))
+      (is (not (str/includes? (text (rs 14)) "## ab"))))))
