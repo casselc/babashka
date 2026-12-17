@@ -13,6 +13,10 @@ A preview of the next release can be installed from
 <!-- - [ ] bump each with bb script/vendor_bundled_sources.clj <lib> <version> -->
 <!-- - [ ] check that the MIMA version tools.deps depends on still uses Maven 3.9.16 and resolver 1.9.27 -->
 
+## Unreleased
+
+- Add `bb mcp`, a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio (or Streamable HTTP with `--http [addr]`) that lets AI agents search bb's built-in namespaces, docstrings, sources and Java classes and evaluate code
+
 ## 1.13.232 (2026-12-16)
 
 - Add `bb repl --connect [addr] -e <expr>` to evaluate an expression on an nREPL server and exit
