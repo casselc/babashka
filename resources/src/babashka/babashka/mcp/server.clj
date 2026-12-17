@@ -2,7 +2,8 @@
   "A Model Context Protocol server for babashka, started by `bb mcp`. It
   speaks JSON-RPC over stdio (the default) or over Streamable HTTP
   (`bb mcp --http [addr]`), and serves the tools in babashka.mcp.tools."
-  (:require [babashka.mcp.tools :as tools]
+  (:require [babashka.mcp.repl :as repl]
+            [babashka.mcp.tools :as tools]
             [cheshire.core :as json]
             [clojure.string :as str])
   (:import [java.io BufferedReader]))
@@ -44,14 +45,18 @@
        " built-ins that do more per call (frequencies, str/join) over per-element"
        " loops. More: https://github.com/babashka/skills"))
 
+(def all-tools (into tools/tools repl/tools))
+
+(def ^:private tools-by-name (into {} (map (juxt :name identity)) all-tools))
+
 (defn- tool-list []
-  (mapv #(dissoc % :fn) tools/tools))
+  (mapv #(dissoc % :fn) all-tools))
 
 (defn- text-result [text error?]
   {:content [{:type "text" :text (str text)}] :isError (boolean error?)})
 
 (defn- call-tool [{:keys [name arguments]}]
-  (when-let [{f :fn schema :inputSchema} (tools/tools-by-name name)]
+  (when-let [{f :fn schema :inputSchema} (tools-by-name name)]
     (let [args (or arguments {})
           missing (remove #(contains? args (keyword %)) (:required schema))]
       (if (seq missing)
@@ -89,7 +94,7 @@
                                          (first supported-versions))
                       :capabilities {:tools {:listChanged false}}
                       :serverInfo {:name "babashka" :version (bb-version)}
-                      :instructions instructions}))
+                      :instructions (str instructions repl/instructions)}))
         "ping" (result id {})
         "tools/list" (result id {:tools (tool-list)})
         "tools/call" (if-let [r (call-tool params)]
@@ -176,7 +181,7 @@
     @(promise)))
 
 (def ^:private usage
-  "Usage: bb mcp [--http [addr]]
+  "Usage: bb mcp [--http [addr]] [--allow-remote-repl]
 
 Starts a Model Context Protocol server that exposes babashka's docs,
 namespaces, Java classes and an eval tool to AI agents.
@@ -185,6 +190,9 @@ namespaces, Java classes and an eval tool to AI agents.
   --http [addr]  Speak MCP over Streamable HTTP at http://addr/mcp.
                  addr defaults to localhost:1668. The eval tool runs any
                  code it is sent, so only bind beyond localhost on purpose.
+  --allow-remote-repl
+                 Let repl_connect attach to REPLs on hosts other than
+                 localhost.
   --help         Print this help.")
 
 (declare -main)
@@ -197,11 +205,16 @@ namespaces, Java classes and an eval tool to AI agents.
   (apply -main args))
 
 (defn -main [& args]
-  (let [[opt addr] args]
-    (case opt
-      nil (serve-stdio!)
-      "--http" (serve-http! (or addr "1668"))
-      ("--help" "-h") (println usage)
-      (binding [*out* *err*]
-        (println (str "Unknown option: " opt "\n\n" usage))
-        (System/exit 1)))))
+  (loop [args args opts {}]
+    (let [[opt addr] args]
+      (case opt
+        nil (if (:http opts) (serve-http! (:http opts)) (serve-stdio!))
+        "--http" (if (and addr (not (str/starts-with? addr "-")))
+                   (recur (drop 2 args) (assoc opts :http addr))
+                   (recur (rest args) (assoc opts :http "1668")))
+        "--allow-remote-repl" (do (swap! repl/config assoc :allow-remote? true)
+                                  (recur (rest args) opts))
+        ("--help" "-h") (println usage)
+        (binding [*out* *err*]
+          (println (str "Unknown option: " opt "\n\n" usage))
+          (System/exit 1))))))

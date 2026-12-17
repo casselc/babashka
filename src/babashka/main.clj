@@ -229,6 +229,8 @@ MCP:
   mcp [--http [addr]]  Start a Model Context Protocol server that lets AI agents search
                        bb's docs, namespaces and classes and evaluate code. Speaks stdio,
                        or Streamable HTTP at addr/mcp (default localhost:1668) with --http.
+                       Its repl_* tools attach to nREPL or prepl servers on localhost,
+                       or on any host with --allow-remote-repl.
 
 Tasks:
 
