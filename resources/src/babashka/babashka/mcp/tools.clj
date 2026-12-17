@@ -708,6 +708,30 @@
                   (when (symbol? v) (symbol (name v)))))
              (tree-seq node/inner? node/children n))))
 
+(defn- log-forms
+  "The top-level nodes of entries' code, whitespace and comments included,
+  in order: {:entry i :node :key :ns :end-ns}, :key from def-key, :ns the
+  namespace the form runs in and :end-ns the one after it."
+  [entries]
+  (vec (for [[i {:keys [code ns]}] (map-indexed vector entries)
+             f (loop [[n & more] (node/children (parser/parse-string-all (strip-script-header code)))
+                      ns-sym ns acc []]
+                 (if-not n
+                   acc
+                   (let [[k ns'] (if (node/whitespace-or-comment? n)
+                                   [nil ns-sym]
+                                   (def-key n ns-sym))]
+                     (recur more ns' (conj acc {:node n :key k :ns ns-sym :end-ns ns'})))))]
+         (assoc f :entry i))))
+
+(defn- form-symbols*
+  "Every symbol in a node, as written."
+  [n]
+  (set (keep #(when (= :token (node/tag %))
+                (let [v (try (node/sexpr %) (catch Exception _ nil))]
+                  (when (symbol? v) v)))
+             (tree-seq node/inner? node/children n))))
+
 (defn- keep-last-defs
   "entries ({:code :ns}) with only one definition of each var left: the
   last one, put where the first one was, as when a definition is edited
@@ -715,16 +739,7 @@
   a var first defined after that spot, or a require came in between.
   Returns [entries dropped-count]."
   [entries]
-  (let [forms (vec (for [[i {:keys [code ns]}] (map-indexed vector entries)
-                         [n k] (loop [[n & more] (node/children (parser/parse-string-all code))
-                                      ns-sym ns acc []]
-                                 (if-not n
-                                   acc
-                                   (let [[k ns'] (if (node/whitespace-or-comment? n)
-                                                   [nil ns-sym]
-                                                   (def-key n ns-sym))]
-                                     (recur more ns' (conj acc [n k])))))]
-                     {:entry i :node n :key k}))
+  (let [forms (log-forms entries)
         positions (group-by :key (keep-indexed (fn [p f] (when (:key f) (assoc f :pos p))) forms))
         first-pos (into {} (for [[k ps] positions] [k (:pos (first ps))]))
         slot (into {}
@@ -758,13 +773,19 @@
           (remove #(str/blank? (:code %))))
      dropped]))
 
-(defn- script-text [env-name entries dropped]
+(defn- starts-with-ns?
+  "True when code's first form is an ns form, which needs no in-ns before it."
+  [code]
+  (let [n (->> (node/children (parser/parse-string-all (strip-script-header code)))
+               (remove node/whitespace-or-comment?)
+               first)]
+    (= "ns" (some-> n form-parts first sym-of str))))
+
+(defn- script-text [env-name entries summary]
   (let [lines (transient [(str "#!/usr/bin/env bb")
                           (str eject-marker " (" (pr-str env-name) ") on "
                                (java.time.LocalDate/now) ".")
-                          (str ";; " (count entries) " evaluations, replayed in order."
-                               (when (pos? dropped)
-                                 (str " " dropped " earlier definitions superseded later were left out.")))
+                          (str ";; " summary)
                           ";; Run it with: bb <this file>"
                           ""])]
     (loop [[{:keys [code ns end-ns]} & more] entries
@@ -773,7 +794,7 @@
            lines lines]
       (if-not code
         (str (str/trim (str/replace (str/join "\n" (persistent! lines)) #"\n{3,}" "\n\n")) "\n")
-        (let [switch (when (not= ns current)
+        (let [switch (when (and (not= ns current) (not (starts-with-ns? code)))
                        (str (when-not (seen ns)
                               (str "(when-not (find-ns '" ns ") (require '" ns "))\n"))
                             "(in-ns '" ns ")\n"))]
@@ -782,13 +803,143 @@
                  (conj seen ns end-ns)
                  (conj! lines (str switch (str/trim (strip-script-header code)) "\n"))))))))
 
-(defn tool-eject [{:keys [env path last_def_only overwrite]}]
+(defn- resolve-in-env
+  "For each symbol in syms, the qualified symbol of the var it resolves to
+  in namespace ns-sym of ctx, or nil."
+  [ctx ns-sym syms]
+  (if-let [the-ns (sci/find-ns ctx ns-sym)]
+    (try
+      (:val (sci/eval-string+
+             ctx
+             (str "(mapv (fn [s] (let [v (try (resolve s) (catch Exception _ nil))]"
+                  " (when (var? v) (symbol v)))) '" (pr-str (vec syms)) ")")
+             {:ns the-ns}))
+      (catch Exception _ (repeat (count syms) nil)))
+    (repeat (count syms) nil)))
+
+(defn- defined-names
+  "Var names a def form makes: its name, plus a record's constructors and
+  a protocol's methods."
+  [n]
+  (let [[head nm & more] (form-parts n)
+        hn (some-> (sym-of head) name)
+        target (sym-of nm)]
+    (when target
+      (let [base (symbol (name target))]
+        (case hn
+          ("defrecord" "deftype")
+          (cond-> [base (symbol (str "->" base))]
+            (= "defrecord" hn) (conj (symbol (str "map->" base))))
+          "defprotocol"
+          (into [base] (keep #(some-> (first (form-parts %)) sym-of name symbol)) more)
+          [base])))))
+
+(def ^:private extending-heads
+  '#{"defmethod" "extend-protocol" "extend-type" "extend" "prefer-method"})
+
+(defn- select-forms
+  "The forms needed to define the vars named in var-names, with their final
+  drafts and transitive dependencies on vars defined in the log, and the
+  ns, require and import forms of their namespaces. Also defmethods and
+  protocol extensions of included vars. Returns [entries missing]."
+  [ctx current-ns entries var-names]
+  (let [forms (log-forms entries)
+        code-forms (vec (keep-indexed (fn [p f] (when-not (node/whitespace-or-comment? (:node f))
+                                                   (assoc f :pos p)))
+                                      forms))
+        ;; qualified var -> the form holding its last definition
+        definer (reduce (fn [m f]
+                          (if (= :var (first (:key f)))
+                            (reduce #(assoc %1 (symbol (str (:ns f)) (str %2)) f) m
+                                    (defined-names (:node f)))
+                            m))
+                        {} code-forms)
+        deps-of (memoize
+                 (fn [f]
+                   (let [syms (vec (form-symbols* (:node f)))]
+                     (->> (resolve-in-env ctx (:ns f) syms)
+                          (keep definer)
+                          (remove #(= (:pos %) (:pos f)))
+                          distinct))))
+        wanted (for [v var-names
+                     :let [sym (symbol v)
+                           q (or (first (resolve-in-env ctx current-ns [sym]))
+                                 (when (namespace sym) sym))]]
+                 [v (definer q)])
+        missing (seq (for [[v f] wanted :when (nil? f)] v))
+        ;; depth-first, dependencies first. A dependency still being
+        ;; visited is a cycle (mutual recursion): declare it instead.
+        order (atom []) visiting (atom #{}) done (atom #{})
+        visit (fn visit [f]
+                (when-not (@visiting (:pos f))
+                  (swap! visiting conj (:pos f))
+                  (doseq [d (deps-of f)]
+                    (if (and (@visiting (:pos d)) (not (@done (:pos d))))
+                      (when (= (:ns d) (:ns f))
+                        (swap! order conj
+                               {:declare (str "(declare " (str/join " " (defined-names (:node d))) ")")
+                                :ns (:ns f) :end-ns (:ns f) :pos (- -1 (count @order))}))
+                      (visit d)))
+                  (swap! done conj (:pos f))
+                  (swap! order conj f)))
+        _ (run! visit (keep second wanted))
+        order @order
+        included (set (map :pos order))
+        included-vars (set (for [[q f] definer :when (included (:pos f))] q))
+        extensions (filter (fn [f]
+                             (let [hn (some-> (first (form-parts (:node f))) sym-of name)]
+                               (and (extending-heads hn)
+                                    (some included-vars
+                                          (resolve-in-env ctx (:ns f) (form-symbols* (:node f)))))))
+                           code-forms)
+        ;; the last defmethod per dispatch value only
+        extensions (sort-by :pos (vals (reduce (fn [m f] (assoc m (or (:key f) (:pos f)) f)) {} extensions)))
+        head-of #(some-> (first (form-parts (:node %))) sym-of name)
+        setup (filter #(loading-heads (head-of %)) code-forms)
+        setup-by-ns (group-by #(if (= "ns" (head-of %)) (:end-ns %) (:ns %)) setup)
+        log-nss (set (keys setup-by-ns))
+        out (atom []) set-up (atom #{})
+        ensure-ns! (fn ensure-ns! [n]
+                     (when-not (@set-up n)
+                       (swap! set-up conj n)
+                       ;; namespaces the log defines must exist before a require of them
+                       (doseq [f (get setup-by-ns n)
+                               dep (form-symbols* (:node f))
+                               :when (and (not= dep n) (log-nss dep))]
+                         (ensure-ns! dep))
+                       (swap! out into (get setup-by-ns n))))
+        _ (doseq [f (concat order extensions)]
+            (ensure-ns! (:ns f))
+            (swap! out conj f))
+        out @out]
+    [(for [f (distinct out)]
+       {:code (or (:declare f) (node/string (:node f))) :ns (:ns f) :end-ns (:end-ns f)})
+     missing]))
+
+(defn tool-eject [{:keys [env path last_def_only overwrite vars]}]
   (let [env-name (or env "default")
         entries (filter :end-ns (log-of env-name))
         _ (when (empty? entries)
             (throw (ex-info (str "Environment " env-name " has no successful eval_persist calls to eject.") {})))
-        [entries dropped] (if last_def_only (keep-last-defs entries) [entries 0])
-        text (script-text env-name entries dropped)]
+        [entries summary]
+        (cond
+          (seq vars)
+          (let [{:keys [ctx ns]} (env! env-name)
+                [forms missing] (select-forms ctx ns entries vars)]
+            (when missing
+              (throw (ex-info (str "No definition in the log of environment " env-name
+                                   " for: " (str/join ", " missing) ".") {})))
+            [forms (str "The final definitions of " (str/join ", " vars)
+                        " and what they depend on (" (count forms) " forms).")])
+
+          last_def_only
+          (let [[es dropped] (keep-last-defs entries)]
+            [es (str (count es) " evaluations, replayed in order."
+                     (when (pos? dropped)
+                       (str " " dropped " earlier definitions superseded later were left out.")))])
+
+          :else [entries (str (count entries) " evaluations, replayed in order.")])
+        text (script-text env-name entries summary)]
     (if-not path
       text
       (let [f (io/file path)]
@@ -798,9 +949,7 @@
           (do (some-> (.getAbsoluteFile f) .getParentFile .mkdirs)
               (spit f text)
               (str "Wrote " (count (str/split-lines text)) " lines to " (.getAbsolutePath f)
-                   " from " (count entries) " evaluations"
-                   (when (pos? dropped) (str ", leaving out " dropped " superseded definitions"))
-                   ". Run it with: bb " (.getPath f))))))))
+                   ". " summary " Run it with: bb " (.getPath f))))))))
 
 (defn tool-env-load [{:keys [env path replace timeout_ms]}]
   (let [env-name (or env "default")
@@ -928,7 +1077,9 @@
                   :properties {:env {:type "string" :description "Environment name (default \"default\")"}
                                :path {:type "string" :description "File to write, e.g. scripts/report.clj. Relative to the server's working directory."}
                                :last_def_only {:type "boolean" :description "Keep only the last definition of each var (and defmethod, s/def), dropping earlier drafts. The last draft goes where the first one was, as if edited in place in a file, unless it needs a var or require that came later; then it stays where it was evaluated. Best effort: review the script."}
-                               :overwrite {:type "boolean" :description "Replace path if it exists (default false)"}}}
+                               :overwrite {:type "boolean" :description "Replace path if it exists (default false)"}
+                               :vars {:type "array" :items {:type "string"}
+                                      :description "Export only these vars (e.g. [\"report\" \"app.core/render\"]): the final definition of each, the vars they use that the log defines, their namespaces' ns and require forms, and defmethods and protocol extensions for them, dependencies first. Probes and one-off calls are left out."}}}
     :fn tool-eject}
    {:name "env_load"
     :description "Start an environment from a Clojure or bb file, for example a script eject wrote and a human then edited. The file is evaluated as one eval_persist call, so its definitions, requires and final namespace are there for the next eval_persist and it shows in env_history."

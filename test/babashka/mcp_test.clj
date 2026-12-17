@@ -145,3 +145,36 @@
       (is (str/includes? (text (rs 17)) "loaded from")))
     (testing "eject of an environment without a log is an error"
       (is (true? (-> (rs 18) :result :isError))))))
+
+(deftest mcp-eject-selected-vars-test
+  (let [dir (str (java.nio.file.Files/createTempDirectory
+                  "bb-mcp" (make-array java.nio.file.attribute.FileAttribute 0)))
+        script (str dir "/selected.clj")
+        rs (mcp (call 1 "eval_persist" {:env "sel" :code "(ns app.util (:require [clojure.string :as str]))\n(defn slug [s] (str/lower-case s))\n(def junk (range 3))"})
+                (call 2 "eval_persist" {:env "sel" :code "(ns app.core (:require [app.util :as u]))\n(defn title [s] (str \"# \" s))"})
+                (call 3 "eval_persist" {:env "sel" :code "(title \"probe\")"})
+                (call 4 "eval_persist" {:env "sel" :code "(defn title [s] (str \"## \" (u/slug s)))"})
+                (call 5 "eval_persist" {:env "sel" :code "(defmulti fmt :k) (defmethod fmt :a [_] (title \"A\")) (defmethod fmt :a [_] (title \"AA\"))"})
+                (call 6 "eval_persist" {:code "(defn even2? [n] (if (zero? n) true (odd2? (dec n))))" :env "x"})
+                (call 7 "eval_persist" {:env "sel" :code "(declare odd2?) (defn even2? [n] (if (zero? n) true (odd2? (dec n)))) (defn odd2? [n] (if (zero? n) false (even2? (dec n))))"})
+                (call 8 "eval_persist" {:env "sel" :code "(defn report [xs] (mapv #(vector (title %) (even2? (count %))) xs))\n(def big-probe (report [\"Ab\"]))\n(defrecord P [a])\n(defn mk [] (->P (fmt {:k :a})))\n(defn unused [] 1)"})
+                (call 9 "eject" {:env "sel" :vars ["report" "app.core/mk"] :path script})
+                (call 10 "eject" {:env "sel" :vars ["nope"]}))]
+    (testing "only the selected vars, their final drafts and their dependencies"
+      (is (not (-> (rs 9) :result :isError)) (text (rs 9)))
+      (let [s (slurp script)]
+        (is (str/includes? s "(ns app.util"))
+        (is (str/includes? s "(defn title [s] (str \"## \" (u/slug s)))"))
+        (is (str/includes? s "(declare even2?)"))
+        (is (str/includes? s "(defmethod fmt :a [_] (title \"AA\"))"))
+        (doseq [left-out ["junk" "probe" "big-probe" "unused" "\"# \"" "\"A\")"]]
+          (is (not (str/includes? s left-out)) left-out))
+        (is (< (str/index-of s "defn slug") (str/index-of s "defn title")
+               (str/index-of s "defn report")))))
+    (testing "the selected script runs"
+      (spit script "\n(in-ns 'app.core)\n(prn (report [\"Ab\" \"C\"]) (:a (mk)))" :append true)
+      (is (str/includes? (test-utils/bb nil script)
+                         "[[\"## ab\" true] [\"## c\" false]] \"## aa\"")))
+    (testing "an unknown var is an error"
+      (is (true? (-> (rs 10) :result :isError)))
+      (is (str/includes? (text (rs 10)) "nope")))))
