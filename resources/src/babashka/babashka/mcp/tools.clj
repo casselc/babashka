@@ -506,7 +506,7 @@
   timeout ms. With keep? false, evaluates with built-in vars read-only,
   restores the state of inherited vars afterwards (see save-state) and
   notes state-changing calls it can't vouch for. Returns the tool result."
-  [{:keys [ctx ns-sym code timeout keep? label on-ns]}]
+  [{:keys [ctx ns-sym code timeout keep? label on-ns file]}]
   (cond
     (exits-process? code)
     {:error? true
@@ -536,7 +536,7 @@
                                          (do (sci/eval-string* ctx (str "(require '" ns-sym ")"))
                                              (sci/find-ns ctx ns-sym)))
                                ;; without this, vars defined here would claim this file as theirs
-                               {:keys [val ns]} (binding [*file* "NO_SOURCE_PATH"]
+                               {:keys [val ns]} (binding [*file* (or file "NO_SOURCE_PATH")]
                                                   (sci/eval-string+ ctx code {:ns start}))]
                            (when on-ns (on-ns (ns-name ns)))
                            {:value (format-value val) :ns (ns-name ns)})))
@@ -548,11 +548,14 @@
       (if (or (= ::timeout res)
               (some #(::timeout (ex-data %)) (take-while some? (iterate ex-cause (:error res)))))
         {:error? true
+         :ran? true
          :text (str "Timed out after " timeout " ms. The evaluation was stopped."
                     " A blocking Java call that ignores interrupts may keep running"
                     " in the background and hold up the next evaluation.")}
         (let [{:keys [value out err error mutators]} res]
           {:error? (boolean error)
+           :ran? true
+           :ns (:ns value)
            :text (truncate
                   (str (when (seq out) (str "--- stdout ---\n" out "\n"))
                        (when (seq err) (str "--- stderr ---\n" err "\n"))
@@ -571,17 +574,30 @@
                               " refs, agents, protocol extensions, Java objects, files) may"
                               " have changed for good."))))})))))
 
-(defn- eval-in-env [{:keys [code env ns timeout_ms]} keep?]
+(defn- log-eval!
+  "Appends a persistent evaluation to env-name's fiddle log: the code, the
+  namespace it started in and the one it ended in (nil when it failed)."
+  [env-name entry]
+  (swap! envs update-in [env-name :log] (fnil conj []) entry))
+
+(defn- eval-in-env [{:keys [code env ns timeout_ms]} keep? & [{:keys [file]}]]
   (let [env-name (or env "default")
-        {:keys [ctx] :as e} (env! env-name)]
-    (run-eval {:ctx (if keep? ctx (sci/fork ctx))
-               :ns-sym (symbol (or ns (:ns e)))
-               :code code
-               :timeout (or timeout_ms 30000)
-               :keep? keep?
-               :label (str "env " env-name (when-not keep? ", changes discarded"))
-               :on-ns (when (and keep? (nil? ns))
-                        #(swap! envs assoc-in [env-name :ns] %))})))
+        {:keys [ctx] :as e} (env! env-name)
+        start-ns (symbol (or ns (:ns e)))
+        res (run-eval {:ctx (if keep? ctx (sci/fork ctx))
+                       :ns-sym start-ns
+                       :code code
+                       :file file
+                       :timeout (or timeout_ms 30000)
+                       :keep? keep?
+                       :label (str "env " env-name (when-not keep? ", changes discarded"))
+                       :on-ns (when (and keep? (nil? ns))
+                                #(swap! envs assoc-in [env-name :ns] %))})]
+    (when (and keep? (:ran? res))
+      (log-eval! env-name {:code code :ns start-ns
+                           :end-ns (when-not (:error? res) (:ns res))
+                           :file file}))
+    res))
 
 (defn tool-eval [args] (eval-in-env args false))
 
@@ -598,9 +614,415 @@
 (defn tool-list-envs [_]
   (let [es @envs]
     (if (seq es)
-      (str/join "\n" (for [[n {:keys [ns]}] (sort-by key es)]
-                       (str n " (ns " ns ")")))
+      (str/join "\n" (for [[n {:keys [ns log]}] (sort-by key es)]
+                       (str n " (ns " ns ", " (count (filter :end-ns log))
+                            " logged evals)")))
       "No environments yet. eval and eval_persist create \"default\" on first use.")))
+
+;;;; fiddle log: what eval_persist did, replayable as a script
+
+(defn- log-of [env-name]
+  (or (get-in @envs [env-name :log])
+      (throw (ex-info (str "No evals logged in environment " (pr-str env-name) "."
+                           " eval_persist logs its code; eval and isolated_eval do not.")
+                      {}))))
+
+(defn tool-env-history [{:keys [env]}]
+  (let [env-name (or env "default")
+        log (log-of env-name)]
+    (str "Fiddle log of environment " env-name ", oldest first. eject writes the"
+         " successful entries as a script; failed ones are left out, though forms"
+         " before the failure did take effect.\n\n"
+         (str/join "\n\n"
+                   (map-indexed
+                    (fn [i {:keys [code ns end-ns file]}]
+                      (str "[" (inc i) "] ns " ns
+                           (when (and end-ns (not= ns end-ns)) (str " -> " end-ns))
+                           (when-not end-ns " FAILED")
+                           (when file (str " (loaded from " file ")"))
+                           "\n" (str/trim code)))
+                    log)))))
+
+(def ^:private eject-marker ";; Ejected from a bb mcp environment")
+
+(defn- strip-script-header
+  "code without a shebang line and the header eject writes, so loading an
+  ejected script and ejecting it again does not stack headers."
+  [code]
+  (let [lines (str/split-lines code)
+        lines (if (some-> (first lines) (str/starts-with? "#!")) (rest lines) lines)
+        lines (if (some-> (first lines) (str/starts-with? eject-marker))
+                (rest (drop-while #(str/starts-with? % ";;") lines))
+                lines)]
+    (str/join "\n" lines)))
+
+(defn- form-parts
+  "The non-whitespace children of a list node, or nil for other nodes."
+  [n]
+  (when (= :list (node/tag n))
+    (seq (remove #(or (node/whitespace-or-comment? %) (= :uneval (node/tag %)))
+                 (node/children n)))))
+
+(defn- sym-of
+  "The symbol a node names, looking through metadata and a quote."
+  [n]
+  (when n
+    (case (node/tag n)
+      :token (let [v (try (node/sexpr n) (catch Exception _ nil))] (when (symbol? v) v))
+      :meta (sym-of (last (remove node/whitespace-or-comment? (node/children n))))
+      :quote (sym-of (first (remove node/whitespace-or-comment? (node/children n))))
+      nil)))
+
+(defn- def-key
+  "What a top-level form defines, as a key that a later definition of the
+  same thing shares, or nil. Also returns the namespace after the form."
+  [n ns-sym]
+  (let [[head nm dispatch] (form-parts n)
+        head (sym-of head)
+        hn (some-> head name)
+        target (sym-of nm)]
+    (cond
+      (and (#{"ns" "in-ns"} hn) (nil? (namespace head)) target)
+      [nil target]
+
+      (nil? hn) [nil ns-sym]
+
+      (= "defmethod" hn)
+      [(when target [:method ns-sym target (some-> dispatch node/string)]) ns-sym]
+
+      ;; clojure.spec's s/def and friends define a keyword, not a var
+      (and (namespace head) (= "def" hn) nm)
+      [[:other head (node/string nm)] ns-sym]
+
+      (and (str/starts-with? hn "def") target)
+      [[:var ns-sym (symbol (name target))] ns-sym]
+
+      :else [nil ns-sym])))
+
+(def ^:private loading-heads
+  '#{"ns" "require" "use" "import" "add-deps" "load-file" "refer"})
+
+(defn- form-symbols [n]
+  (set (keep #(when (= :token (node/tag %))
+                (let [v (try (node/sexpr %) (catch Exception _ nil))]
+                  (when (symbol? v) (symbol (name v)))))
+             (tree-seq node/inner? node/children n))))
+
+(defn- log-forms
+  "The top-level nodes of entries' code, whitespace and comments included,
+  in order: {:entry i :node :key :ns :end-ns}, :key from def-key, :ns the
+  namespace the form runs in and :end-ns the one after it."
+  [entries]
+  (vec (for [[i {:keys [code ns]}] (map-indexed vector entries)
+             f (loop [[n & more] (node/children (parser/parse-string-all (strip-script-header code)))
+                      ns-sym ns acc []]
+                 (if-not n
+                   acc
+                   (let [[k ns'] (if (node/whitespace-or-comment? n)
+                                   [nil ns-sym]
+                                   (def-key n ns-sym))]
+                     (recur more ns' (conj acc {:node n :key k :ns ns-sym :end-ns ns'})))))]
+         (assoc f :entry i))))
+
+(defn- form-symbols*
+  "Every symbol in a node, as written."
+  [n]
+  (set (keep #(when (= :token (node/tag %))
+                (let [v (try (node/sexpr %) (catch Exception _ nil))]
+                  (when (symbol? v) v)))
+             (tree-seq node/inner? node/children n))))
+
+(defn- keep-last-defs
+  "entries ({:code :ns}) with only one definition of each var left: the
+  last one, put where the first one was, as when a definition is edited
+  in place in a file. It stays where it was last evaluated when it uses
+  a var first defined after that spot, or a require came in between.
+  Returns [entries dropped-count]."
+  [entries]
+  (let [forms (log-forms entries)
+        positions (group-by :key (keep-indexed (fn [p f] (when (:key f) (assoc f :pos p))) forms))
+        first-pos (into {} (for [[k ps] positions] [k (:pos (first ps))]))
+        slot (into {}
+                   (for [[k ps] positions
+                         :when (next ps)
+                         :let [from (:pos (first ps))
+                               final (last ps)
+                               between (subvec forms (inc from) (:pos final))
+                               used (form-symbols (:node final))
+                               later-var? (some (fn [{fk :key}]
+                                                  (and (= :var (first fk))
+                                                       (> (first-pos fk) from)
+                                                       (used (nth fk 2))))
+                                                between)
+                               loads? (some (fn [{n :node}]
+                                              (some-> (first (form-parts n)) sym-of name loading-heads))
+                                            between)]]
+                     [k (if (or later-var? loads?) (:pos final) from)]))
+        out (map-indexed
+             (fn [p {:keys [key node] :as f}]
+               (assoc f :text
+                      (cond
+                        (not (slot key)) (node/string node)
+                        (= p (slot key)) (node/string (:node (last (positions key))))
+                        :else nil)))
+             forms)
+        dropped (count (filter #(and (:key %) (nil? (:text %))) out))
+        texts (reduce (fn [m {:keys [entry text]}] (update m entry str text)) {} out)]
+    [(->> entries
+          (map-indexed (fn [i e] (assoc e :code (get texts i ""))))
+          (remove #(str/blank? (:code %))))
+     dropped]))
+
+(defn- starts-with-ns?
+  "True when code's first form is an ns form, which needs no in-ns before it."
+  [code]
+  (let [n (->> (node/children (parser/parse-string-all (strip-script-header code)))
+               (remove node/whitespace-or-comment?)
+               first)]
+    (= "ns" (some-> n form-parts first sym-of str))))
+
+(defn- script-text [env-name entries summary]
+  (let [lines (transient [(str "#!/usr/bin/env bb")
+                          (str eject-marker " (" (pr-str env-name) ") on "
+                               (java.time.LocalDate/now) ".")
+                          (str ";; " summary)
+                          ";; Run it with: bb <this file>"
+                          ""])]
+    (loop [[{:keys [code ns end-ns]} & more] entries
+           current 'user
+           seen #{'user}
+           lines lines]
+      (if-not code
+        (str (str/trim (str/replace (str/join "\n" (persistent! lines)) #"\n{3,}" "\n\n")) "\n")
+        (let [switch (when (and (not= ns current) (not (starts-with-ns? code)))
+                       (str (when-not (seen ns)
+                              (str "(when-not (find-ns '" ns ") (require '" ns "))\n"))
+                            "(in-ns '" ns ")\n"))]
+          (recur more
+                 (or end-ns ns)
+                 (conj seen ns end-ns)
+                 (conj! lines (str switch (str/trim (strip-script-header code)) "\n"))))))))
+
+(defn- resolve-in-env
+  "For each symbol in syms, the qualified symbol of the var it resolves to
+  in namespace ns-sym of ctx, or nil."
+  [ctx ns-sym syms]
+  (if-let [the-ns (sci/find-ns ctx ns-sym)]
+    (try
+      (:val (sci/eval-string+
+             ctx
+             (str "(mapv (fn [s] (let [v (try (resolve s) (catch Exception _ nil))]"
+                  " (when (var? v) (symbol v)))) '" (pr-str (vec syms)) ")")
+             {:ns the-ns}))
+      (catch Exception _ (repeat (count syms) nil)))
+    (repeat (count syms) nil)))
+
+(defn- defined-names
+  "Var names a def form makes: its name, plus a record's constructors and
+  a protocol's methods."
+  [n]
+  (let [[head nm & more] (form-parts n)
+        hn (some-> (sym-of head) name)
+        target (sym-of nm)]
+    (when target
+      (let [base (symbol (name target))]
+        (case hn
+          ("defrecord" "deftype")
+          (cond-> [base (symbol (str "->" base))]
+            (= "defrecord" hn) (conj (symbol (str "map->" base))))
+          "defprotocol"
+          (into [base] (keep #(some-> (first (form-parts %)) sym-of name symbol)) more)
+          [base])))))
+
+(def ^:private extending-heads
+  '#{"defmethod" "extend-protocol" "extend-type" "extend" "prefer-method"})
+
+(defn- log-definer
+  "Qualified var symbol -> the form (from log-forms) holding its last
+  definition."
+  [forms]
+  (reduce (fn [m f]
+            (if (= :var (first (:key f)))
+              (reduce #(assoc %1 (symbol (str (:ns f)) (str %2)) f) m
+                      (defined-names (:node f)))
+              m))
+          {} forms))
+
+(defn- select-forms
+  "The forms needed to define the vars named in var-names, with their final
+  drafts and transitive dependencies on vars defined in the log, and the
+  ns, require and import forms of their namespaces. Also defmethods and
+  protocol extensions of included vars. Returns [entries missing]."
+  [ctx current-ns entries var-names]
+  (let [forms (log-forms entries)
+        code-forms (vec (keep-indexed (fn [p f] (when-not (node/whitespace-or-comment? (:node f))
+                                                   (assoc f :pos p)))
+                                      forms))
+        definer (log-definer code-forms)
+        deps-of (memoize
+                 (fn [f]
+                   (let [syms (vec (form-symbols* (:node f)))]
+                     (->> (resolve-in-env ctx (:ns f) syms)
+                          (keep definer)
+                          (remove #(= (:pos %) (:pos f)))
+                          distinct))))
+        wanted (for [v var-names
+                     :let [sym (symbol v)
+                           q (or (first (resolve-in-env ctx current-ns [sym]))
+                                 (when (namespace sym) sym))]]
+                 [v (definer q)])
+        missing (seq (for [[v f] wanted :when (nil? f)] v))
+        ;; depth-first, dependencies first. A dependency still being
+        ;; visited is a cycle (mutual recursion): declare it instead.
+        order (atom []) visiting (atom #{}) done (atom #{})
+        visit (fn visit [f]
+                (when-not (@visiting (:pos f))
+                  (swap! visiting conj (:pos f))
+                  (doseq [d (deps-of f)]
+                    (if (and (@visiting (:pos d)) (not (@done (:pos d))))
+                      (when (= (:ns d) (:ns f))
+                        (swap! order conj
+                               {:declare (str "(declare " (str/join " " (defined-names (:node d))) ")")
+                                :ns (:ns f) :end-ns (:ns f) :pos (- -1 (count @order))}))
+                      (visit d)))
+                  (swap! done conj (:pos f))
+                  (swap! order conj f)))
+        _ (run! visit (keep second wanted))
+        order @order
+        included (set (map :pos order))
+        included-vars (set (for [[q f] definer :when (included (:pos f))] q))
+        ;; a defmethod or extension belongs to its multimethod or protocol:
+        ;; the second element, or for extend-type any protocol named at top level
+        extensions (filter (fn [f]
+                             (let [[head target & more] (form-parts (:node f))
+                                   hn (some-> (sym-of head) name)
+                                   targets (keep sym-of (if (= "extend-type" hn) more [target]))]
+                               (and (extending-heads hn)
+                                    (some included-vars (resolve-in-env ctx (:ns f) targets)))))
+                           code-forms)
+        ;; the last defmethod per dispatch value only
+        extensions (sort-by :pos (vals (reduce (fn [m f] (assoc m (or (:key f) (:pos f)) f)) {} extensions)))
+        head-of #(some-> (first (form-parts (:node %))) sym-of name)
+        setup (filter #(loading-heads (head-of %)) code-forms)
+        setup-by-ns (group-by #(if (= "ns" (head-of %)) (:end-ns %) (:ns %)) setup)
+        log-nss (set (keys setup-by-ns))
+        out (atom []) set-up (atom #{})
+        ensure-ns! (fn ensure-ns! [n]
+                     (when-not (@set-up n)
+                       (swap! set-up conj n)
+                       ;; namespaces the log defines must exist before a require of them
+                       (doseq [f (get setup-by-ns n)
+                               dep (form-symbols* (:node f))
+                               :when (and (not= dep n) (log-nss dep))]
+                         (ensure-ns! dep))
+                       (swap! out into (get setup-by-ns n))))
+        _ (doseq [f (concat order extensions)]
+            (ensure-ns! (:ns f))
+            (swap! out conj f))
+        out @out]
+    [(for [f (distinct out)]
+       {:code (or (:declare f) (node/string (:node f))) :ns (:ns f) :end-ns (:end-ns f)})
+     missing]))
+
+(defn- env-source
+  "The latest logged definition of symbol in environment env-name, as text,
+  or nil."
+  [env-name symbol]
+  (when-let [{:keys [ctx ns log]} (get @envs env-name)]
+    (let [entries (filter :end-ns log)
+          sym (clojure.core/symbol symbol)
+          q (or (first (resolve-in-env ctx ns [sym])) (when (namespace sym) sym))
+          f (get (log-definer (log-forms entries)) q)]
+      (when f
+        (str ";; latest definition of " q " in env " env-name
+             ", from eval_persist call " (inc (:entry f)) " of env_history\n"
+             (node/string (:node f)))))))
+
+(defn tool-source-in-env
+  "source, looking in an environment's fiddle log first when env is given,
+  and in the default environment's when the var is not built in."
+  [{:keys [symbol env] :as args}]
+  (or (when env
+        (or (env-source env symbol)
+            (throw (ex-info (str "No logged definition of " symbol " in env " env "."
+                                 " Only eval_persist calls are logged.") {}))))
+      (let [res (tool-source args)]
+        (if (and (string? res)
+                 (re-find #"^(Could not resolve|.* was defined with eval)" res))
+          (or (env-source "default" symbol) res)
+          res))))
+
+(defn tool-eject [{:keys [env path last_def_only overwrite vars main]}]
+  (let [env-name (or env "default")
+        vars (cond-> (vec vars) (and main (not (some #{main} vars))) (conj main))
+        entries (filter :end-ns (log-of env-name))
+        _ (when (empty? entries)
+            (throw (ex-info (str "Environment " env-name " has no successful eval_persist calls to eject.") {})))
+        [entries summary]
+        (cond
+          (seq vars)
+          (let [{:keys [ctx ns]} (env! env-name)
+                [forms missing] (select-forms ctx ns entries vars)]
+            (when missing
+              (throw (ex-info (str "No definition in the log of environment " env-name
+                                   " for: " (str/join ", " missing) ".") {})))
+            (let [main-sym (when main
+                             (or (first (resolve-in-env ctx ns [(symbol main)]))
+                                 (symbol main)))
+                  ;; runs when bb runs the file, not when env_load or load-file loads it
+                  entry (when main-sym
+                          {:code (str "(when (= *file* (System/getProperty \"babashka.file\"))\n"
+                                      "  (apply " (name main-sym) " *command-line-args*))")
+                           :ns (symbol (namespace main-sym))
+                           :end-ns (symbol (namespace main-sym))})]
+              [(cond-> (vec forms) entry (conj entry))
+               (str "The final definitions of " (str/join ", " vars)
+                    " and what they depend on (" (count forms) " forms)."
+                    (when main-sym (str " Running the file calls " main-sym
+                                        " with the command line arguments.")))]))
+
+          last_def_only
+          (let [[es dropped] (keep-last-defs entries)]
+            [es (str (count es) " evaluations, replayed in order."
+                     (when (pos? dropped)
+                       (str " " dropped " earlier definitions superseded later were left out.")))])
+
+          :else [entries (str (count entries) " evaluations, replayed in order.")])
+        text (script-text env-name entries summary)]
+    (if-not path
+      (str text "\n;; --- preview only, nothing written. Pass path to write it; a relative"
+           " path resolves against " (System/getProperty "user.dir") " ---")
+      (let [f (io/file path)]
+        (if (and (.exists f) (not overwrite))
+          {:error? true
+           :text (str (.getAbsolutePath f) " exists. Pass overwrite=true to replace it.")}
+          (do (some-> (.getAbsoluteFile f) .getParentFile .mkdirs)
+              (spit f text)
+              (str "Wrote " (count (str/split-lines text)) " lines to " (.getAbsolutePath f)
+                   " (working directory " (System/getProperty "user.dir") "). " summary
+                   " Run it with: bb " (.getPath f)
+                   "\nThe environment is unchanged. Remember that eval discards REPL state but"
+                   " not side effects such as files it wrote.")))))))
+
+(defn tool-env-load [{:keys [env path replace timeout_ms]}]
+  (let [env-name (or env "default")
+        f (io/file path)]
+    (cond
+      (not (.isFile f))
+      {:error? true :text (str "No file " (.getAbsolutePath f) ".")}
+
+      (and (contains? @envs env-name) (not replace))
+      {:error? true
+       :text (str "Environment " env-name " already exists. Pass replace=true to start it"
+                  " over from the file, or name a new env.")}
+
+      :else
+      (do (swap! envs dissoc env-name)
+          (eval-in-env {:code (strip-script-header (slurp f))
+                        :env env-name
+                        :timeout_ms (or timeout_ms 120000)}
+                       true
+                       {:file (.getAbsolutePath f)})))))
 
 ;;;; tool table
 
@@ -636,12 +1058,13 @@
                   :required ["symbol"]}
     :fn tool-doc}
    {:name "source"
-    :description "Source code of a var (clojure.repl/source-fn). Works offline for code loaded from files and for bundled sources. For built-in vars bb downloads the matching library jars from Maven, which needs network access; otherwise the definition's file and line are returned."
+    :description "Source code of a var (clojure.repl/source-fn). With env, the latest definition of a var you made with eval_persist in that environment (its current draft); without env, vars that bb does not have are looked up in the default environment. Works offline for code loaded from files and for bundled sources. For built-in vars bb downloads the matching library jars from Maven, which needs network access; otherwise the definition's file and line are returned."
     :inputSchema {:type "object"
-                  :properties {:symbol {:type "string" :description "Qualified symbol, e.g. babashka.fs/glob"}
+                  :properties {:symbol {:type "string" :description "e.g. babashka.fs/glob, or my-fn with env"}
+                               :env {:type "string" :description "Environment whose eval_persist log to read the definition from"}
                                :timeout_ms {:type "integer" :description "Default 60000"}}
                   :required ["symbol"]}
-    :fn tool-source}
+    :fn tool-source-in-env}
    {:name "list_namespaces"
     :description "All loaded namespaces with the first line of their docstring, optionally filtered by a regex."
     :inputSchema {:type "object"
@@ -677,7 +1100,7 @@
                   :required ["code"]}
     :fn tool-eval}
    {:name "eval_persist"
-    :description "Evaluate Clojure code with babashka and keep its changes in a named environment, REPL style: defs, requires, aliases and the current namespace (after in-ns or ns) are there for the next eval or eval_persist with the same env. Environments are isolated from each other and are created on first use from babashka's state when the server started. The lookup tools (doc, apropos, source...) do not see environment definitions; evaluate (clojure.repl/doc my-fn) instead. Returns the value plus captured stdout and stderr."
+    :description "Evaluate Clojure code with babashka and keep its changes in a named environment, REPL style: defs, requires, aliases and the current namespace (after in-ns or ns) are there for the next eval or eval_persist with the same env. Environments are isolated from each other and are created on first use from babashka's state when the server started. The lookup tools other than source (doc, apropos...) do not see environment definitions; evaluate (clojure.repl/doc my-fn) instead. Returns the value plus captured stdout and stderr. Workflow for a script, all in one env: eval_persist (defn fetch ...) and (defn main ...); to change one, read its current draft with source {symbol: \"fetch\", env}, then eval_persist the new defn; check it with eval {code: \"(fetch 3)\"} so checks stay out of the export; preview with eject {vars: [\"fetch\"]}; write with eject {main: \"main\", path: \"report.clj\"}; run it with bb report.clj. After editing the file on disk, env_load {path, env, replace: true} makes it the environment again."
     :inputSchema {:type "object"
                   :properties {:code {:type "string" :description "One or more Clojure forms; the value of the last is returned"}
                                :env {:type "string" :description "Environment name (default \"default\")"}
@@ -697,6 +1120,31 @@
     :description "Eval environments that exist, with the current namespace of each."
     :inputSchema {:type "object" :properties {}}
     :fn tool-list-envs}
+   {:name "env_history"
+    :description "The fiddle log of an environment: each eval_persist call's code, in order, with the namespace it ran in and whether it failed. Use it to review how you got to the current state before eject."
+    :inputSchema {:type "object"
+                  :properties {:env {:type "string" :description "Environment name (default \"default\")"}}}
+    :fn tool-env-history}
+   {:name "eject"
+    :description "Turn an environment's successful eval_persist calls into a runnable babashka script a human can keep: the code in order, with in-ns forms where the namespace changed, so requires and add-deps run before the code that needs them. Without path, returns the script text; with path, writes it there. eval and isolated_eval calls are not part of it. Review the result: exploratory calls with side effects are kept as they were. To export just the code a program needs, pass main (its entry function) and/or vars: preview without path, then write with path."
+    :inputSchema {:type "object"
+                  :properties {:env {:type "string" :description "Environment name (default \"default\")"}
+                               :path {:type "string" :description "File to write, e.g. scripts/report.clj. Relative to the server's working directory."}
+                               :last_def_only {:type "boolean" :description "Keep only the last definition of each var (and defmethod, s/def), dropping earlier drafts. The last draft goes where the first one was, as if edited in place in a file, unless it needs a var or require that came later; then it stays where it was evaluated. Best effort: review the script."}
+                               :overwrite {:type "boolean" :description "Replace path if it exists (default false)"}
+                               :main {:type "string" :description "Entry function, e.g. \"main\" or \"app.cli/-main\". Exports it and what it needs, like vars, and ends the script with (apply main *command-line-args*), run only when bb runs the file, so env_load can still load it."}
+                               :vars {:type "array" :items {:type "string"}
+                                      :description "Export only these vars (e.g. [\"report\" \"app.core/render\"]): the final definition of each, the vars they use that the log defines, their namespaces' ns and require forms, and defmethods and protocol extensions for them, dependencies first. Probes and one-off calls are left out."}}}
+    :fn tool-eject}
+   {:name "env_load"
+    :description "Start an environment from a Clojure or bb file, for example a script eject wrote and a human then edited. The file is evaluated as one eval_persist call, so its definitions, requires and final namespace are there for the next eval_persist and it shows in env_history."
+    :inputSchema {:type "object"
+                  :properties {:path {:type "string" :description "File to load, relative to the server's working directory"}
+                               :env {:type "string" :description "Environment name (default \"default\")"}
+                               :replace {:type "boolean" :description "Discard an existing environment of that name first (default false)"}
+                               :timeout_ms {:type "integer" :description "Default 120000"}}
+                  :required ["path"]}
+    :fn tool-env-load}
    {:name "about"
     :description "This babashka's version, build features and the versions of its built-in libraries (like bb describe and bb print-deps). Check it before claiming bb lacks a feature."
     :inputSchema {:type "object" :properties {}}
