@@ -384,25 +384,88 @@
                       (assoc m env-name {:ctx (sci/fork (base-ctx)) :ns 'user}))))
       (get env-name)))
 
-(defn- ctx-vars [ctx]
-  (for [[_ ns-map] (:namespaces @(:env ctx))
+(defn- ctx-vars
+  "The vars ctx can see, leaving out this server's own state."
+  [ctx]
+  (for [[ns-sym ns-map] (:namespaces @(:env ctx))
+        :when (not (str/starts-with? (str ns-sym) "babashka.mcp."))
         [_ v] ns-map
         :when (var? v)]
     v))
 
-(defn- save-roots
-  "[var root] of every bound, non-dynamic var ctx can see."
+(defn- save-state
+  "What a discarded evaluation must put back. Built-in vars are read-only
+  in a restricted fork, so for them only the method tables of
+  multimethods (print-method...). For other vars, the root and, when the
+  root is an atom, a volatile or a multimethod, its value or methods."
   [ctx]
-  (into [] (keep (fn [v] (try (when (and (not (:dynamic (meta v))) (bound? v))
-                                [v @v])
-                              (catch Exception _ nil))))
+  (into []
+        (keep (fn [v]
+                (try
+                  (let [m (meta v)]
+                    (when (and (not (:dynamic m)) (bound? v))
+                      (let [root @v
+                            multi? (instance? clojure.lang.MultiFn root)]
+                        (cond
+                          (:sci/built-in m) (when multi? [v root [:methods (methods root)]])
+                          :else [v root (cond
+                                          (instance? clojure.lang.Atom root) [:atom @root]
+                                          (volatile? root) [:volatile @root]
+                                          multi? [:methods (methods root)])]))))
+                  (catch Exception _ nil))))
         (ctx-vars ctx)))
 
-(defn- restore-roots! [saved]
-  (doseq [[v root] saved]
-    (try (when-not (identical? root @v)
-           (alter-var-root v (constantly root)))
-         (catch Exception _ nil))))
+(defn- restore-state! [saved]
+  (doseq [[v root [kind value]] saved]
+    (try
+      (when-not (identical? root @v)
+        (alter-var-root v (constantly root)))
+      (case kind
+        :atom (when-not (identical? value @root) (reset! root value))
+        :volatile (when-not (identical? value @root) (vreset! root value))
+        :methods (when-not (= value (methods root))
+                   (remove-all-methods root)
+                   (doseq [[dispatch f] value]
+                     (.addMethod ^clojure.lang.MultiFn root dispatch f)))
+        nil)
+      (catch Exception _ nil))))
+
+(def ^:private unrestored-mutators
+  "Functions and macros that change state shared with the environment.
+  A discarded eval restores atoms, volatiles and multimethods held
+  directly by a var, and var roots; these can reach further."
+  '#{clojure.core/swap! clojure.core/reset! clojure.core/swap-vals! clojure.core/reset-vals!
+     clojure.core/compare-and-set! clojure.core/vswap! clojure.core/vreset!
+     clojure.core/alter-var-root clojure.core/intern clojure.core/alter-meta!
+     clojure.core/reset-meta! clojure.core/ns-unmap clojure.core/ns-unalias clojure.core/remove-ns
+     clojure.core/defmethod clojure.core/remove-method clojure.core/remove-all-methods
+     clojure.core/prefer-method clojure.core/extend clojure.core/extend-type
+     clojure.core/extend-protocol clojure.core/alter clojure.core/ref-set
+     clojure.core/commute clojure.core/send clojure.core/send-off clojure.core/send-via
+     clojure.core/add-watch clojure.core/remove-watch clojure.core/set-validator!
+     clojure.core/aset clojure.core/deliver})
+
+(defn- mutators-in
+  "Sorted names of state-changing functions that code mentions, resolved
+  in ns-sym of ctx, before and after macroexpansion. Best effort: it can't
+  see into functions code calls, symbols resolved at run time or Java
+  interop."
+  [ctx ns-sym code]
+  (try
+    (let [{found :val}
+          (sci/eval-string+
+           ctx
+           (str "(let [raw '[" code "\n]"
+                "      all (concat (tree-seq coll? seq raw)"
+                "                  (tree-seq coll? seq (clojure.walk/macroexpand-all raw)))]"
+                "  (set (keep (fn [x] (when (symbol? x)"
+                "                       (if (= 'set! x) 'set!"
+                "                         (when-let [v (try (resolve x) (catch Exception _ nil))]"
+                "                           (when (var? v) (symbol v))))))"
+                "             all)))")
+           {:ns (sci/find-ns ctx ns-sym)})]
+      (seq (sort (filter #(or (= 'set! %) (unrestored-mutators %)) found))))
+    (catch Exception _ nil)))
 
 (def ^:private exit-classes #{"System" "java.lang.System" "Runtime" "java.lang.Runtime"})
 
@@ -429,8 +492,10 @@
       (if (< (count s) 100) s (with-out-str (pprint/pprint v))))))
 
 (defn- run-eval
-  "Evaluates code in ctx starting in namespace ns-sym. With keep? false,
-  restores the roots of inherited vars afterwards. Returns the tool result."
+  "Evaluates code in ctx starting in namespace ns-sym, stopping it after
+  timeout ms. With keep? false, evaluates with built-in vars read-only,
+  restores the state of inherited vars afterwards (see save-state) and
+  notes state-changing calls it can't vouch for. Returns the tool result."
   [{:keys [ctx ns-sym code timeout keep? label on-ns]}]
   (cond
     (exits-process? code)
@@ -445,10 +510,20 @@
      :text (str "Another evaluation is still running after " timeout " ms. Try again later.")}
 
     :else
-    (let [res (with-timeout timeout
-                #(let [saved (when-not keep? (save-roots ctx))]
+    (let [deadline (+ (System/currentTimeMillis) timeout)
+          ;; SCI calls this on every fn and loop entry, so even a busy loop stops
+          ctx (cond-> (assoc ctx :interrupt-fn
+                             (fn []
+                               (when (> (System/currentTimeMillis) deadline)
+                                 (throw (ex-info "Evaluation timed out" {::timeout true})))))
+                ;; built-in vars are read-only when restricted
+                (not keep?) (assoc :unrestricted false))
+          res (with-timeout (+ timeout 1000)
+                #(let [saved (when-not keep? (save-state ctx))
+                       mutators (when-not keep? (mutators-in ctx ns-sym code))]
                    (try
-                     (with-captured-output*
+                     (assoc
+                      (with-captured-output*
                        (fn []
                          (let [start (or (sci/find-ns ctx ns-sym)
                                          (do (sci/eval-string* ctx (str "(require '" ns-sym ")"))
@@ -458,15 +533,17 @@
                                                   (sci/eval-string+ ctx code {:ns start}))]
                            (when on-ns (on-ns (ns-name ns)))
                            {:value (format-value val) :ns (ns-name ns)})))
+                      :mutators mutators)
                      (finally
-                       (when saved (restore-roots! saved))
+                       (when saved (restore-state! saved))
                        (.release ^java.util.concurrent.Semaphore eval-permit)))))]
-      (if (= ::timeout res)
+      (if (or (= ::timeout res)
+              (some #(::timeout (ex-data %)) (take-while some? (iterate ex-cause (:error res)))))
         {:error? true
-         :text (str "Timed out after " timeout " ms. The evaluation was cancelled,"
-                    " but a busy loop may keep running in the background"
-                    " and hold up the next evaluation.")}
-        (let [{:keys [value out err error]} res]
+         :text (str "Timed out after " timeout " ms. The evaluation was stopped."
+                    " A blocking Java call that ignores interrupts may keep running"
+                    " in the background and hold up the next evaluation.")}
+        (let [{:keys [value out err error mutators]} res]
           {:error? (boolean error)
            :text (truncate
                   (str (when (seq out) (str "--- stdout ---\n" out "\n"))
@@ -477,7 +554,14 @@
                               (when-let [d (not-empty (ex-data error))]
                                 (str "\n" (pr-str (dissoc d :sci.impl/callstack)))))
                          (str "--- value ---\n" (str/trimr (:value value))))
-                       "\n--- " label (when-let [n (:ns value)] (str ", ns " n)) " ---"))})))))
+                       "\n--- " label (when-let [n (:ns value)] (str ", ns " n)) " ---"
+                       (when mutators
+                         (str "\nNote: this code uses " (str/join ", " mutators) "."
+                              " Discarding restores var roots and the atoms, volatiles and"
+                              " multimethods vars hold directly, and built-in vars are"
+                              " read-only here, but other state it reaches (nested atoms,"
+                              " refs, agents, protocol extensions, Java objects, files) may"
+                              " have changed for good."))))})))))
 
 (defn- eval-in-env [{:keys [code env ns timeout_ms]} keep?]
   (let [env-name (or env "default")
@@ -576,7 +660,7 @@
                   :required ["prefix"]}
     :fn tool-complete}
    {:name "eval"
-    :description "Try Clojure code with babashka: returns the value (pretty printed) plus captured stdout and stderr, then throws away the changes to the environment (defs, requires, aliases, namespace switches, redefined vars). Effects outside the interpreter, such as files, processes, atoms and defmethod on existing multimethods, still happen. Use eval_persist to keep changes. Code runs with the same permissions as this server; do not call System/exit, throw (ex-info msg {:babashka/exit n}) instead."
+    :description "Try Clojure code with babashka: returns the value (pretty printed) plus captured stdout and stderr, then throws away the changes to the environment. Defs, requires, aliases, namespace switches, var roots, and the atoms, volatiles and multimethods held directly by vars are put back; built-in vars are read-only. Other state the code reaches (nested atoms, refs, agents, protocol extensions, Java objects, files, processes) can still change; the result notes state-changing calls it spots. Use eval_persist to keep changes. Code runs with the same permissions as this server; do not call System/exit, throw (ex-info msg {:babashka/exit n}) instead."
     :inputSchema {:type "object"
                   :properties {:code {:type "string" :description "One or more Clojure forms; the value of the last is returned"}
                                :env {:type "string" :description "Environment to start from (default \"default\"); see eval_persist"}
