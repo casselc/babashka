@@ -41,9 +41,14 @@
                 (call 14 "eval" {:code "(System/exit 3)"})
                 (call 15 "list_envs" {})
                 (call 16 "search" {:query "html"})
-                (call 17 "about" {}))]
+                (call 17 "about" {})
+                (call 18 "eval_persist" {:code "(def a (atom 0)) (defmulti m identity) (defmethod m 1 [_] :one)"})
+                (call 19 "eval" {:code "(swap! a inc) (defmethod m 2 [_] :two) (alter-var-root #'clojure.core/str (constantly 1))"})
+                (call 20 "eval" {:code "[@a (sort (keys (methods m))) (str 1)]"})
+                (call 21 "eval" {:code "(loop [] (recur))" :timeout_ms 500})
+                (call 22 "eval" {:code "(inc 1)" :timeout_ms 2000}))]
     (testing "a notification gets no response"
-      (is (= (set (range 1 18)) (set (keys rs)))))
+      (is (= (set (range 1 23)) (set (keys rs)))))
     (testing "initialize"
       (is (= "2025-06-18" (-> (rs 1) :result :protocolVersion)))
       (is (= "babashka" (-> (rs 1) :result :serverInfo :name))))
@@ -74,6 +79,13 @@
       (is (str/includes? (text (rs 15)) "other (ns user)"))
       (is (str/includes? (text (rs 16)) "Jsoup"))
       (is (str/includes? (text (rs 17)) "babashka")))
+    (testing "discarded evals restore atoms and multimethods, protect built-ins"
+      (is (str/includes? (text (rs 19)) "read-only"))
+      (is (str/includes? (text (rs 19)) "Note: this code uses"))
+      (is (str/includes? (text (rs 20)) "[0 (1) \"1\"]")))
+    (testing "a busy loop is stopped at the timeout"
+      (is (str/includes? (text (rs 21)) "Timed out"))
+      (is (str/includes? (text (rs 22)) "2")))
     (testing "classes"
       (is (str/includes? (text (rs 8)) "java.time.LocalDate")))
     (testing "unknown method"
