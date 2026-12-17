@@ -662,7 +662,7 @@
   save-state) and notes state-changing calls it can't vouch for. Returns
   the tool result. Waiting for the eval lock and preparing are timed
   separately from running, and messages say which took the time."
-  [{:keys [ctx ns-sym code timeout keep? label on-ns file note lock after]}]
+  [{:keys [ctx ns-sym code timeout keep? label on-ns file note lock after prepare]}]
   (let [asked (now)
         {:keys [permit holder deadline]} (or lock (new-lock))]
     (cond
@@ -698,7 +698,14 @@
           {:error? true :text "Cancelled before it started."})
 
       :else
-      (let [acquired (now)
+      (let [;; what depends on the environment's state is read now, holding its lock
+            prepared (try (when prepare (prepare))
+                          (catch Throwable e
+                            (.release ^java.util.concurrent.Semaphore permit)
+                            (throw e)))
+            ctx (or (:ctx prepared) ctx)
+            ns-sym (or (:ns-sym prepared) ns-sym)
+            acquired (now)
             _ (reset! holder {:label label :since acquired :job *job*})
             phases (atom {:wait (- acquired asked)})
             run-start (promise)
@@ -1099,16 +1106,19 @@
         (map? res) (update res :text str s)
         :else res))
 
-(defn- eval-in-env [{:keys [code env ns timeout_ms]} keep? & [{:keys [file]}]]
+(defn- eval-in-env [{:keys [code env ns timeout_ms]} keep? & [{:keys [file before]}]]
   (let [fix (when-not file (repair/repair code))
         code (or (:code fix) code)
         env-name (or env "default")
         _ (evict-envs! env-name)
         _ (swap! evicted dissoc env-name)
-        {:keys [ctx] :as e} (env! env-name)
-        start-ns (symbol (or ns (:ns e)))
-        res (run-eval {:ctx (if keep? ctx (sci/fork ctx))
-                       :ns-sym start-ns
+        start-ns (volatile! nil)
+        res (run-eval {:prepare (fn []
+                                  (when before (before))
+                                  (let [{:keys [ctx] :as e} (env! env-name)]
+                                    (vreset! start-ns (symbol (or ns (:ns e))))
+                                    {:ctx (if keep? ctx (sci/fork ctx))
+                                     :ns-sym @start-ns}))
                        :code code
                        :file file
                        :note (some-> fix repair/note)
@@ -1119,7 +1129,7 @@
                        ;; log while the env's lock is held
                        :after (when keep?
                                 (fn [{:keys [error value]}]
-                                  (log-eval! env-name {:code code :ns start-ns
+                                  (log-eval! env-name {:code code :ns @start-ns
                                                        :end-ns (when-not error (:ns value))
                                                        :file file})
                                   (when-not error (save-env! env-name))))
@@ -1793,18 +1803,17 @@
       (not (.isFile f))
       {:error? true :text (str "No file " (.getAbsolutePath f) ".")}
 
-      (and (contains? @envs env-name) (not replace))
-      {:error? true
-       :text (str "Environment " env-name " already exists. Pass replace=true to start it"
-                  " over from the file, or name a new env.")}
-
       :else
-      (do (swap! envs dissoc env-name)
-          (eval-in-env {:code (strip-script-header (slurp f))
-                        :env env-name
-                        :timeout_ms (or timeout_ms 120000)}
-                       true
-                       {:file (.getAbsolutePath f)})))))
+      (eval-in-env {:code (strip-script-header (slurp f))
+                    :env env-name
+                    :timeout_ms (or timeout_ms 120000)}
+                   true
+                   {:file (.getAbsolutePath f)
+                    ;; checked holding the env's lock, after earlier requests
+                    :before #(if (and (contains? @envs env-name) (not replace))
+                               (throw (ex-info (str "Environment " env-name " already exists. Pass replace=true"
+                                                    " to start it over from the file, or name a new env.") {}))
+                               (swap! envs dissoc env-name))}))))
 
 ;;;; tool table
 
