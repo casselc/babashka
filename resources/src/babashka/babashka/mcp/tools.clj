@@ -1135,6 +1135,17 @@
 (def ^:private extending-heads
   '#{"defmethod" "extend-protocol" "extend-type" "extend" "prefer-method"})
 
+(defn- log-definer
+  "Qualified var symbol -> the form (from log-forms) holding its last
+  definition."
+  [forms]
+  (reduce (fn [m f]
+            (if (= :var (first (:key f)))
+              (reduce #(assoc %1 (symbol (str (:ns f)) (str %2)) f) m
+                      (defined-names (:node f)))
+              m))
+          {} forms))
+
 (defn- select-forms
   "The forms needed to define the vars named in var-names, with their final
   drafts and transitive dependencies on vars defined in the log, and the
@@ -1145,13 +1156,7 @@
         code-forms (vec (keep-indexed (fn [p f] (when-not (node/whitespace-or-comment? (:node f))
                                                    (assoc f :pos p)))
                                       forms))
-        ;; qualified var -> the form holding its last definition
-        definer (reduce (fn [m f]
-                          (if (= :var (first (:key f)))
-                            (reduce #(assoc %1 (symbol (str (:ns f)) (str %2)) f) m
-                                    (defined-names (:node f)))
-                            m))
-                        {} code-forms)
+        definer (log-definer code-forms)
         deps-of (memoize
                  (fn [f]
                    (let [syms (vec (form-symbols* (:node f)))]
@@ -1216,6 +1221,34 @@
     [(for [f (distinct out)]
        {:code (or (:declare f) (node/string (:node f))) :ns (:ns f) :end-ns (:end-ns f)})
      missing]))
+
+(defn- env-source
+  "The latest logged definition of symbol in environment env-name, as text,
+  or nil."
+  [env-name symbol]
+  (when-let [{:keys [ctx ns log]} (get @envs env-name)]
+    (let [entries (filter :end-ns log)
+          sym (clojure.core/symbol symbol)
+          q (or (first (resolve-in-env ctx ns [sym])) (when (namespace sym) sym))
+          f (get (log-definer (log-forms entries)) q)]
+      (when f
+        (str ";; latest definition of " q " in env " env-name
+             ", from eval_persist call " (inc (:entry f)) " of env_history\n"
+             (node/string (:node f)))))))
+
+(defn tool-source-in-env
+  "source, looking in an environment's fiddle log first when env is given,
+  and in the default environment's when the var is not built in."
+  [{:keys [symbol env] :as args}]
+  (or (when env
+        (or (env-source env symbol)
+            (throw (ex-info (str "No logged definition of " symbol " in env " env "."
+                                 " Only eval_persist calls are logged.") {}))))
+      (let [res (tool-source args)]
+        (if (and (string? res)
+                 (re-find #"^(Could not resolve|.* was defined with eval)" res))
+          (or (env-source "default" symbol) res)
+          res))))
 
 (defn tool-eject [{:keys [env path last_def_only overwrite vars main]}]
   (let [env-name (or env "default")
@@ -1322,12 +1355,13 @@
                   :required ["symbol"]}
     :fn tool-doc}
    {:name "source"
-    :description "Source of a var. Built-in vars need network (bb fetches library jars); otherwise returns file and line."
+    :description "Source of a var. With env, the latest eval_persist definition in that environment. Built-in vars need network (bb fetches library jars); otherwise returns file and line."
     :inputSchema {:type "object"
-                  :properties {:symbol {:type "string" :description "e.g. babashka.fs/glob"}
+                  :properties {:symbol {:type "string" :description "e.g. babashka.fs/glob, or my-fn with env"}
+                               :env {:type "string" :description "Environment whose eval_persist log to read"}
                                :timeout_ms {:type "integer" :description "Default 60000"}}
                   :required ["symbol"]}
-    :fn tool-source}
+    :fn tool-source-in-env}
    {:name "list_namespaces"
     :description "Loaded namespaces with their first docstring line."
     :inputSchema {:type "object"
@@ -1364,7 +1398,7 @@
                   :required ["code"]}
     :fn tool-eval}
    {:name "eval_persist"
-    :description "Run code and keep its changes in a named environment, REPL style, logging it for eject. Environments are isolated. Lookup tools don't see their definitions: eval (doc my-fn) instead. Script recipe: redefine functions in place here, test with eval (kept out of the log), preview eject with main or vars, then eject with path."
+    :description "Run code and keep its changes in a named environment, REPL style, logging it for eject. Environments are isolated. Lookup tools other than source don't see their definitions: eval (doc my-fn) instead. Script workflow in one env: eval_persist (defn fetch ...) and (defn main ...); to change one, read it with source {symbol: \"fetch\", env}, eval_persist the new defn, check with eval so checks stay out of the export, preview with eject {vars: [\"fetch\"]}, write with eject {main: \"main\", path: \"report.clj\"}, test with run_script. After editing the file, env_load {path, env, replace: true}."
     :inputSchema {:type "object"
                   :properties {:code {:type "string" :description "Forms; the last value is returned"}
                                :env {:type "string" :description "Default \"default\""}
