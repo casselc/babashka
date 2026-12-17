@@ -486,6 +486,16 @@
 ;; one evaluation at a time: environments share the vars they inherit
 (defonce ^:private eval-permit (java.util.concurrent.Semaphore. 1))
 
+;; When the running evaluation must stop. It lives here, not in a closure
+;; over each eval's deadline, because functions an evaluation defines keep
+;; the context they were defined in, :interrupt-fn included: a function
+;; from an earlier eval_persist must answer to the current deadline.
+(defonce ^:private eval-deadline (atom Long/MAX_VALUE))
+
+(defn- check-deadline []
+  (when (> (System/currentTimeMillis) @eval-deadline)
+    (throw (ex-info "Evaluation timed out" {::timeout true}))))
+
 (defn- format-value [v]
   (binding [*print-length* 100 *print-level* 10]
     (let [s (pr-str v)]
@@ -510,12 +520,9 @@
      :text (str "Another evaluation is still running after " timeout " ms. Try again later.")}
 
     :else
-    (let [deadline (+ (System/currentTimeMillis) timeout)
+    (let [_ (reset! eval-deadline (+ (System/currentTimeMillis) timeout))
           ;; SCI calls this on every fn and loop entry, so even a busy loop stops
-          ctx (cond-> (assoc ctx :interrupt-fn
-                             (fn []
-                               (when (> (System/currentTimeMillis) deadline)
-                                 (throw (ex-info "Evaluation timed out" {::timeout true})))))
+          ctx (cond-> (assoc ctx :interrupt-fn check-deadline)
                 ;; built-in vars are read-only when restricted
                 (not keep?) (assoc :unrestricted false))
           res (with-timeout (+ timeout 1000)
@@ -535,6 +542,7 @@
                            {:value (format-value val) :ns (ns-name ns)})))
                       :mutators mutators)
                      (finally
+                       (reset! eval-deadline Long/MAX_VALUE)
                        (when saved (restore-state! saved))
                        (.release ^java.util.concurrent.Semaphore eval-permit)))))]
       (if (or (= ::timeout res)
