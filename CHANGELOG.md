@@ -18,6 +18,7 @@ A preview of the next release can be installed from
 - Add `bb mcp`, a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio (or Streamable HTTP with `--http [addr]`) that lets AI agents search bb's built-in namespaces, docstrings, sources and Java classes, and evaluate code in named, isolated environments
 - `bb mcp`: `repl_connect`, `repl_eval`, `repl_list` and `repl_disconnect` tools attach to running nREPL servers (bb, JVM Clojure, shadow-cljs and others) or prepl servers by name, so an agent can evaluate code in the process where the work lives
 - `bb mcp --tools a,b` and `--disable-tools c,d` choose which tools the server offers
+- `bb mcp`: eval tools repair unbalanced delimiters from the code's indentation (parinfer indent mode, vendored from parinferish) and show what ran; `--no-repair` turns this off. Timeouts say how long was spent waiting for the eval lock, preparing and running
 
 ## 1.13.232 (2026-12-16)
 

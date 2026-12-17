@@ -3,7 +3,8 @@
   nREPL server (bb, JVM Clojure, shadow-cljs...) and prepl servers. Each
   connection has a name, so an agent can keep several open at once and
   evaluate in the process where the work lives."
-  (:require [clojure.edn :as edn]
+  (:require [babashka.mcp.repair :as repair]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [nrepl.core :as nrepl])
@@ -286,6 +287,11 @@
   (let [conn-name (or name "default")
         timeout (long (or timeout_ms 30000))]
     (if-let [{:keys [kind ^Semaphore lock] :as conn} (@connections conn-name)]
+      (if-let [fix (repair/repair code)]
+        ;; this is someone's live process: let the agent decide to run the fix
+        (error "Not run: the code has unbalanced delimiters (" (:error fix) ")."
+               " Reading the indentation as intended gives the code below;"
+               " send it with repl_eval if that is what you meant.\n" (:code fix))
       (if-not (.tryAcquire lock timeout TimeUnit/MILLISECONDS)
         (error "Connection " conn-name " is still busy with another evaluation after " timeout " ms.")
         (try
@@ -297,7 +303,7 @@
           (catch java.net.SocketException e
             (error "The connection to " conn-name " failed: " (ex-message e)
                    ". repl_disconnect and repl_connect again."))
-          (finally (.release lock))))
+          (finally (.release lock)))))
       (error "No connection named " conn-name "."
              (if (seq @connections)
                (str " Open: " (str/join ", " (sort (keys @connections))) ".")

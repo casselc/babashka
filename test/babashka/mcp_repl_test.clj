@@ -73,7 +73,8 @@
                     (call 16 "repl_eval" {:name "p" :code "1"})
                     (call 17 "repl_connect" {:name "f" :port_file port-file})
                     (call 18 "repl_eval" {:name "f" :code "(inc 1)"})
-                    (call 19 "repl_connect" {:name "n" :port nrepl-port}))]
+                    (call 19 "repl_connect" {:name "n" :port nrepl-port})
+                    (call 20 "repl_eval" {:name "f" :code "(let [x 1]\n  (inc x"}))]
         (fs/delete-if-exists port-file)
         (testing "the tools are listed and described"
           (is (every? (set (map :name (-> (rs 2) :result :tools)))
@@ -110,7 +111,11 @@
         (testing "port_file, and names stay unique"
           (is (str/includes? (text (rs 17)) "Connected. f: nrepl"))
           (is (str/includes? (text (rs 18)) "2"))
-          (is (error? (rs 19))))))))
+          (is (error? (rs 19))))
+        (testing "repl_eval proposes a delimiter repair instead of running it"
+          (is (error? (rs 20)))
+          (is (str/includes? (text (rs 20)) "Not run"))
+          (is (str/includes? (text (rs 20)) "(inc x))")))))))
 
 (deftest mcp-tool-selection-test
   (let [list-tools (fn [& flags]
@@ -141,3 +146,25 @@
               :let [detail (search n)]]
         (is (str/starts-with? detail (str "## " n ": ")))
         (is (not (str/includes? detail "(not found)")) detail)))))
+
+(deftest mcp-delimiter-repair-test
+  (let [run (fn [& flags]
+              (let [out (apply tu/bb (str/join "\n" (map json/generate-string
+                                                         [(call 1 "eval" {:code "(let [x 1]\n  (+ x 2"})
+                                                          (call 2 "eval" {:code "(loop [] (recur))" :timeout_ms 300})]))
+                               "mcp" flags)]
+                (into {} (map (comp (juxt :id identity) #(json/parse-string % true)))
+                      (remove str/blank? (str/split-lines out)))))
+        rs (run)
+        off (run "--no-repair")]
+    (testing "code that fails to read on a delimiter is repaired from its indentation"
+      (is (not (error? (rs 1))))
+      (is (str/includes? (text (rs 1)) "delimiters repaired"))
+      (is (str/includes? (text (rs 1)) "(+ x 2))"))
+      (is (str/includes? (text (rs 1)) "3")))
+    (testing "--no-repair reports the read error"
+      (is (error? (off 1)))
+      (is (not (str/includes? (text (off 1)) "repaired"))))
+    (testing "a timeout says how long the code ran"
+      (is (str/includes? (text (rs 2)) "the code ran"))
+      (is (str/includes? (text (rs 2)) "ms running")))))

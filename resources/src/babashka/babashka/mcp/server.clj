@@ -2,7 +2,8 @@
   "A Model Context Protocol server for babashka, started by `bb mcp`. It
   speaks JSON-RPC over stdio (the default) or over Streamable HTTP
   (`bb mcp --http [addr]`), and serves the tools in babashka.mcp.tools."
-  (:require [babashka.mcp.repl :as repl]
+  (:require [babashka.mcp.repair :as repair]
+            [babashka.mcp.repl :as repl]
             [babashka.mcp.tools :as tools]
             [cheshire.core :as json]
             [clojure.string :as str])
@@ -20,7 +21,8 @@
 (def instructions
   (str "babashka (bb) is a fast-starting native Clojure interpreter that changes"
        " faster than your training data, so check here before relying on memory."
-       " Start with search; eval to try code.\n\n"
+       " Start with search; eval to try code. Evals fix unbalanced delimiters"
+       " from the indentation and show what they ran.\n\n"
        "Built in, never add to :deps: JSON cheshire.core, XML clojure.data.xml,"
        " YAML clj-yaml.core (YAML 1.1), CSV clojure.data.csv, HTML parsing"
        " org.jsoup.Jsoup, HTML generation hiccup2.core, templates selmer.parser,"
@@ -181,8 +183,8 @@
     @(promise)))
 
 (def ^:private usage
-  (str "Usage: bb mcp [--http [addr]] [--allow-remote-repl] [--tools names]
-              [--disable-tools names]
+  (str "Usage: bb mcp [--http [addr]] [--allow-remote-repl] [--no-repair]
+              [--tools names] [--disable-tools names]
 
 Starts a Model Context Protocol server that exposes babashka's docs,
 namespaces, Java classes and an eval tool to AI agents.
@@ -194,6 +196,8 @@ namespaces, Java classes and an eval tool to AI agents.
   --allow-remote-repl
                  Let repl_connect attach to REPLs on hosts other than
                  localhost.
+  --no-repair    Report code with unbalanced delimiters as a read error
+                 instead of repairing it from its indentation.
   --tools a,b    Offer only these tools (comma-separated names).
   --disable-tools c,d
                  Offer every tool but these. Combined with --tools, the
@@ -239,6 +243,8 @@ Tools: " (str/join ", " tool-names)))
         "--http" (if (and addr (not (str/starts-with? addr "-")))
                    (recur (drop 2 args) (assoc opts :http addr))
                    (recur (rest args) (assoc opts :http "1668")))
+        "--no-repair" (do (reset! repair/enabled? false)
+                          (recur (rest args) opts))
         "--allow-remote-repl" (do (swap! repl/config assoc :allow-remote? true)
                                   (recur (rest args) opts))
         ("--tools" "--disable-tools")

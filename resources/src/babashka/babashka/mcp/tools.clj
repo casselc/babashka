@@ -5,6 +5,7 @@
   them, so tools can be added or swapped here without touching the
   protocol code."
   (:require [babashka.classes :as classes]
+            [babashka.mcp.repair :as repair]
             [babashka.nrepl.impl.sci :as nrepl-sci]
             [clojure.java.io :as io]
             [clojure.pprint :as pprint]
@@ -573,85 +574,137 @@
 ;; one evaluation at a time: environments share the vars they inherit
 (defonce ^:private eval-permit (java.util.concurrent.Semaphore. 1))
 
+;; what holds eval-permit: {:label :since}, for messages to those waiting
+(defonce ^:private eval-holder (atom nil))
+
 (defn- format-value [v]
   (binding [*print-length* 100 *print-level* 10]
     (let [s (pr-str v)]
       (if (< (count s) 100) s (with-out-str (pprint/pprint v))))))
 
+(defn- now [] (System/currentTimeMillis))
+
+(defn- timing
+  "How long each phase took, for footers and timeout messages."
+  [{:keys [wait prep run]}]
+  (str/join ", " (cond-> []
+                   (and wait (>= wait 50)) (conj (str wait " ms waiting for the eval lock"))
+                   (and prep (>= prep 200)) (conj (str prep " ms preparing"))
+                   run (conj (str run " ms running")))))
+
 (defn- run-eval
   "Evaluates code in ctx starting in namespace ns-sym, stopping it after
-  timeout ms. With keep? false, evaluates with built-in vars read-only,
-  restores the state of inherited vars afterwards (see save-state) and
-  notes state-changing calls it can't vouch for. Returns the tool result."
-  [{:keys [ctx ns-sym code timeout keep? label on-ns file]}]
-  (cond
-    (exits-process? code)
-    {:error? true
-     :text (str "Refused: this code would end the process, and with it the MCP server"
-                " (System/exit, Runtime .exit/.halt or babashka.process/exec)."
-                " To signal failure, throw (ex-info \"message\" {:babashka/exit 1}) instead.")}
+  timeout ms of running. With keep? false, evaluates with built-in vars
+  read-only, restores the state of inherited vars afterwards (see
+  save-state) and notes state-changing calls it can't vouch for. Returns
+  the tool result. Waiting for the eval lock and preparing are timed
+  separately from running, and messages say which took the time."
+  [{:keys [ctx ns-sym code timeout keep? label on-ns file note]}]
+  (let [asked (now)]
+    (cond
+      (exits-process? code)
+      {:error? true
+       :text (str "Refused: this code would end the process, and with it the MCP server"
+                  " (System/exit, Runtime .exit/.halt or babashka.process/exec)."
+                  " To signal failure, throw (ex-info \"message\" {:babashka/exit 1}) instead.")}
 
-    (not (.tryAcquire ^java.util.concurrent.Semaphore eval-permit
-                      (long timeout) java.util.concurrent.TimeUnit/MILLISECONDS))
-    {:error? true
-     :text (str "Another evaluation is still running after " timeout " ms. Try again later.")}
+      (not (.tryAcquire ^java.util.concurrent.Semaphore eval-permit
+                        (long timeout) java.util.concurrent.TimeUnit/MILLISECONDS))
+      {:error? true
+       :text (str "Not started: waited " (- (now) asked) " ms for the eval lock"
+                  (when-let [{h :label since :since} @eval-holder]
+                    (str ", which " h " has held for " (- (now) since) " ms"))
+                  ". Only one evaluation runs at a time; try again when it finishes."
+                  " An evaluation that timed out in a blocking Java call can hold the lock until that call returns.")}
 
-    :else
-    (let [deadline (+ (System/currentTimeMillis) timeout)
-          ;; SCI calls this on every fn and loop entry, so even a busy loop stops
-          ctx (cond-> (assoc ctx :interrupt-fn
-                             (fn []
-                               (when (> (System/currentTimeMillis) deadline)
-                                 (throw (ex-info "Evaluation timed out" {::timeout true})))))
-                ;; built-in vars are read-only when restricted
-                (not keep?) (assoc :unrestricted false))
-          res (with-timeout (+ timeout 1000)
-                #(let [saved (when-not keep? (save-state ctx))
-                       mutators (when-not keep? (mutators-in ctx ns-sym code))]
-                   (try
-                     (assoc
-                      (with-captured-output*
-                       (fn []
-                         (let [start (or (sci/find-ns ctx ns-sym)
-                                         (do (sci/eval-string* ctx (str "(require '" ns-sym ")"))
-                                             (sci/find-ns ctx ns-sym)))
-                               ;; without this, vars defined here would claim this file as theirs
-                               {:keys [val ns]} (binding [*file* (or file "NO_SOURCE_PATH")]
-                                                  (sci/eval-string+ ctx code {:ns start}))]
-                           (when on-ns (on-ns (ns-name ns)))
-                           {:value (format-value val) :ns (ns-name ns)})))
-                      :mutators mutators)
-                     (finally
-                       (when saved (restore-state! saved))
-                       (.release ^java.util.concurrent.Semaphore eval-permit)))))]
-      (if (or (= ::timeout res)
-              (some #(::timeout (ex-data %)) (take-while some? (iterate ex-cause (:error res)))))
-        {:error? true
-         :ran? true
-         :text (str "Timed out after " timeout " ms. The evaluation was stopped."
-                    " A blocking Java call that ignores interrupts may keep running"
-                    " in the background and hold up the next evaluation.")}
-        (let [{:keys [value out err error mutators]} res]
-          {:error? (boolean error)
-           :ran? true
-           :ns (:ns value)
-           :text (truncate
-                  (str (when (seq out) (str "--- stdout ---\n" out "\n"))
-                       (when (seq err) (str "--- stderr ---\n" err "\n"))
-                       (if error
-                         (str "--- exception ---\n"
-                              (.getName (class error)) ": " (ex-message error)
-                              (when-let [d (not-empty (ex-data error))]
-                                (str "\n" (pr-str (dissoc d :sci.impl/callstack)))))
-                         (str "--- value ---\n" (str/trimr (:value value))))
-                       "\n--- " label (when-let [n (:ns value)] (str ", ns " n)) " ---"
-                       (when mutators
-                         (str "\nNote: this code uses " (str/join ", " mutators) "."
-                              " Discarding restores var roots and the atoms, volatiles and"
-                              " multimethods vars hold directly, and built-in vars are"
-                              " read-only here, but other state it reaches (nested atoms,"
-                              " refs, agents, protocol extensions, Java objects, files) may"
-                              " have changed for good."))))})))))
+      :else
+      (let [acquired (now)
+            _ (reset! eval-holder {:label label :since acquired})
+            phases (atom {:wait (- acquired asked)})
+            run-start (promise)
+            deadline (atom Long/MAX_VALUE)
+            ;; SCI calls this on every fn and loop entry, so even a busy loop stops
+            run-ctx (cond-> (assoc ctx :interrupt-fn
+                                   (fn []
+                                     (when (> (now) @deadline)
+                                       (throw (ex-info "Evaluation timed out" {::timeout true})))))
+                      ;; built-in vars are read-only when restricted
+                      (not keep?) (assoc :unrestricted false))
+            saved (atom nil)
+            fut (future
+                  (try
+                    (reset! saved (when-not keep? (save-state ctx)))
+                    (let [mutators (when-not keep? (mutators-in ctx ns-sym code))
+                          t (now)]
+                      (swap! phases assoc :prep (- t acquired))
+                      (reset! deadline (+ t timeout))
+                      (deliver run-start t)
+                      (assoc
+                       (with-captured-output*
+                        (fn []
+                          (let [start (or (sci/find-ns run-ctx ns-sym)
+                                          (do (sci/eval-string* run-ctx (str "(require '" ns-sym ")"))
+                                              (sci/find-ns run-ctx ns-sym)))
+                                ;; without this, vars defined here would claim this file as theirs
+                                {:keys [val ns]} (binding [*file* (or file "NO_SOURCE_PATH")]
+                                                   (sci/eval-string+ run-ctx code {:ns start}))]
+                            (when on-ns (on-ns (ns-name ns)))
+                            {:value (format-value val) :ns (ns-name ns)})))
+                       :mutators mutators))
+                    (finally
+                      (when (realized? run-start)
+                        (swap! phases assoc :run (- (now) @run-start)))
+                      (some-> @saved restore-state!)
+                      (reset! eval-holder nil)
+                      (.release ^java.util.concurrent.Semaphore eval-permit))))
+            ;; preparing gets its own allowance, running gets timeout plus a second to wind down
+            res (loop []
+                  (let [r (deref fut 100 ::pending)
+                        t (now)]
+                    (cond
+                      (not= ::pending r) r
+                      (and (realized? run-start) (> t (+ @run-start timeout 1000))) ::timeout
+                      (and (not (realized? run-start)) (> t (+ acquired (max timeout 30000)))) ::timeout
+                      :else (recur))))
+            _ (when (= ::timeout res) (future-cancel fut))
+            timed-out? (or (= ::timeout res)
+                           (some #(::timeout (ex-data %)) (take-while some? (iterate ex-cause (:error res)))))
+            ph (cond-> @phases
+                 (and timed-out? (realized? run-start)) (assoc :run (- (now) @run-start))
+                 (not (realized? run-start)) (assoc :prep (- (now) acquired)))]
+        (if timed-out?
+          {:error? true
+           :ran? (realized? run-start)
+           :text (str "Timed out: "
+                      (if (realized? run-start)
+                        (str "the code ran " (:run ph) " ms and was stopped (timeout_ms " timeout ").")
+                        (str "preparing the environment took " (:prep ph) " ms, so the code never started."))
+                      " Time spent: " (timing ph) "."
+                      " A blocking Java call that ignores interrupts may keep running"
+                      " in the background and hold the eval lock.")}
+          (let [{:keys [value out err error mutators]} res]
+            {:error? (boolean error)
+             :ran? true
+             :ns (:ns value)
+             :text (truncate
+                    (str note
+                         (when (seq out) (str "--- stdout ---\n" out "\n"))
+                         (when (seq err) (str "--- stderr ---\n" err "\n"))
+                         (if error
+                           (str "--- exception ---\n"
+                                (.getName (class error)) ": " (ex-message error)
+                                (when-let [d (not-empty (ex-data error))]
+                                  (str "\n" (pr-str (dissoc d :sci.impl/callstack)))))
+                           (str "--- value ---\n" (str/trimr (:value value))))
+                         "\n--- " label (when-let [n (:ns value)] (str ", ns " n))
+                         ", " (timing ph) " ---"
+                         (when mutators
+                           (str "\nNote: this code uses " (str/join ", " mutators) "."
+                                " Discarding restores var roots and the atoms, volatiles and"
+                                " multimethods vars hold directly, and built-in vars are"
+                                " read-only here, but other state it reaches (nested atoms,"
+                                " refs, agents, protocol extensions, Java objects, files) may"
+                                " have changed for good."))))}))))))
 
 (defn- log-eval!
   "Appends a persistent evaluation to env-name's fiddle log: the code, the
@@ -660,13 +713,16 @@
   (swap! envs update-in [env-name :log] (fnil conj []) entry))
 
 (defn- eval-in-env [{:keys [code env ns timeout_ms]} keep? & [{:keys [file]}]]
-  (let [env-name (or env "default")
+  (let [fix (when-not file (repair/repair code))
+        code (or (:code fix) code)
+        env-name (or env "default")
         {:keys [ctx] :as e} (env! env-name)
         start-ns (symbol (or ns (:ns e)))
         res (run-eval {:ctx (if keep? ctx (sci/fork ctx))
                        :ns-sym start-ns
                        :code code
                        :file file
+                       :note (some-> fix repair/note)
                        :timeout (or timeout_ms 30000)
                        :keep? keep?
                        :label (str "env " env-name (when-not keep? ", changes discarded"))
@@ -683,12 +739,14 @@
 (defn tool-eval-persist [args] (eval-in-env args true))
 
 (defn tool-isolated-eval [{:keys [code ns timeout_ms]}]
-  (run-eval {:ctx (sci/fork (base-ctx))
-             :ns-sym (symbol (or ns "user"))
-             :code code
-             :timeout (or timeout_ms 30000)
-             :keep? false
-             :label "fresh environment, discarded"}))
+  (let [fix (repair/repair code)]
+    (run-eval {:ctx (sci/fork (base-ctx))
+               :ns-sym (symbol (or ns "user"))
+               :code (or (:code fix) code)
+               :note (some-> fix repair/note)
+               :timeout (or timeout_ms 30000)
+               :keep? false
+               :label "fresh environment, discarded"})))
 
 (defn tool-list-envs [_]
   (let [es @envs]
@@ -966,7 +1024,7 @@
                   :required ["prefix"]}
     :fn tool-complete}
    {:name "eval"
-    :description "Try code, then discard its changes (defs, requires, var roots, atoms held by vars; built-ins are read-only). Files, processes and deeper state can still change. Returns value, stdout and stderr."
+    :description "Run code against an environment, then discard its changes: for trying things. Defs, requires, var roots and atoms held by vars are restored and built-ins are read-only; files, processes and deeper state can still change."
     :inputSchema {:type "object"
                   :properties {:code {:type "string" :description "Forms; the last value is returned"}
                                :env {:type "string" :description "Environment to start from (default \"default\")"}
@@ -975,7 +1033,7 @@
                   :required ["code"]}
     :fn tool-eval}
    {:name "eval_persist"
-    :description "Evaluate and keep the changes in a named environment, REPL style (defs, requires, current ns). Environments are isolated. Lookup tools don't see their definitions: eval (doc my-fn) instead."
+    :description "Run code and keep its changes in a named environment, REPL style, logging it for eject. Environments are isolated. Lookup tools don't see their definitions: eval (doc my-fn) instead."
     :inputSchema {:type "object"
                   :properties {:code {:type "string" :description "Forms; the last value is returned"}
                                :env {:type "string" :description "Default \"default\""}
@@ -984,7 +1042,7 @@
                   :required ["code"]}
     :fn tool-eval-persist}
    {:name "isolated_eval"
-    :description "Evaluate in a fresh, throwaway environment (bb as it started)."
+    :description "Run code in a fresh environment (bb as it started) and throw it away. Sees nothing from eval_persist."
     :inputSchema {:type "object"
                   :properties {:code {:type "string" :description "Forms; the last value is returned"}
                                :ns {:type "string" :description "Default user"}
@@ -1001,7 +1059,7 @@
                   :properties {:env {:type "string" :description "Default \"default\""}}}
     :fn tool-env-history}
    {:name "eject"
-    :description "Write an environment's successful eval_persist calls as a runnable bb script; without path, return the text. Side effects are kept, so review it."
+    :description "Export an environment's logged eval_persist calls as a runnable bb script: returns the text, or writes path. Side effects are kept, so review it."
     :inputSchema {:type "object"
                   :properties {:env {:type "string" :description "Default \"default\""}
                                :path {:type "string" :description "File to write, relative to the server's working directory"}
