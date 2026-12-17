@@ -123,3 +123,21 @@
       (let [names (list-tools "--disable-tools" "eval,repl_eval")]
         (is (some #{"doc"} names))
         (is (not-any? #{"eval" "repl_eval"} names))))))
+
+(deftest mcp-search-categories-test
+  (let [search (fn [q]
+                 (-> (tu/bb (json/generate-string
+                             {:jsonrpc "2.0" :id 1 :method "tools/call"
+                              :params {:name "search" :arguments {:query q}}})
+                            "mcp")
+                     str/trim (json/parse-string true) :result :content first :text))
+        listing (search "")
+        names (keep #(second (re-matches #"(\S+) - .*" %)) (str/split-lines listing))]
+    (testing "an empty search lists the categories"
+      (is (str/includes? listing "json - JSON"))
+      (is (< 20 (count names))))
+    (testing "every key var of every category resolves"
+      (doseq [n names
+              :let [detail (search n)]]
+        (is (str/starts-with? detail (str "## " n ": ")))
+        (is (not (str/includes? detail "(not found)")) detail)))))

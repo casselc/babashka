@@ -242,7 +242,11 @@
                        (str s
                             (when (:macro m) " [macro]")
                             (when-let [a (:arglists m)] (str " " (pr-str a)))
-                            (when-let [d (first-line (:doc m))] (str "\n    " d)))))))
+                            (when-let [d (first-line (:doc m))]
+                 ;; markdown links cost context and say little here
+                 (str "\n    " (-> d
+                                  (str/replace #"\[([^\]]+)\]\([^)]*\)" "$1")
+                                  (str/replace #"\[\[([^\]]+)\]\]" "$1")))))))))
     (str "No namespace " ns " is loaded or requirable.")))
 
 (defn- class-names []
@@ -267,63 +271,146 @@
                             (when ns (str " (" ns ")")))))
       (str "No completions for " (pr-str prefix) "."))))
 
-;;;; what to use for common tasks
+;;;; categories: what to use for common tasks
 ;;
 ;; Docstrings can't say "for HTML use Jsoup", so search checks these first.
-;; Facts from the babashka agent skill, https://github.com/babashka/skills
+;; An empty search lists the categories; a category's name shows its key
+;; vars, documented from the binary. Facts from the babashka agent skill,
+;; https://github.com/babashka/skills
 
-(def task-hints
-  [[#"(?i)html|scrap|jsoup|dom\b|css selector"
-    "Parse HTML with Jsoup, built in: (import '[org.jsoup Jsoup]) (Jsoup/parse s). Not a pod and not regexes. Generate HTML with hiccup2.core."]
-   [#"(?i)xml"
-    "XML: clojure.data.xml, built in."]
-   [#"(?i)json"
-    "JSON: cheshire.core or clojure.data.json, built in."]
-   [#"(?i)yaml|yml"
-    "YAML: clj-yaml.core, built in. It parses YAML 1.1: yes/no/on/off become booleans, 010 is octal, 12:30 is 750. Quote such values to keep strings."]
-   [#"(?i)csv"
-    "CSV: clojure.data.csv, built in."]
-   [#"(?i)transit"
-    "Transit: cognitect.transit, built in."]
-   [#"(?i)markdown"
-    "Markdown to HTML: (str (hiccup2.core/html (nextjournal.markdown/->hiccup md))), built in."]
-   [#"(?i)\bcli\b|command.?line|args|argv|option pars"
-    "Command line arguments: babashka.cli, built in."]
-   [#"(?i)file|director|path|glob|\bfs\b"
-    "Files and directories: babashka.fs, built in."]
-   [#"(?i)process|shell|subprocess|spawn|\bexec"
-    "Processes and shell commands: babashka.process, built in."]
-   [#"(?i)http|request|websocket|rest\b|\burl\b"
-    "HTTP client: babashka.http-client (websockets: babashka.http-client.websocket). HTTP server: org.httpkit.server. All built in."]
-   [#"(?i)template|selmer"
-    "Templates: selmer.parser, built in."]
-   [#"(?i)ffi|\bc lib|native lib|shared lib"
-    "Calling C libraries: babashka.ffi, built in."]
-   [#"(?i)terminal|tui|jline|readline"
-    "Terminal: babashka.terminal and JLine 4 (org.jline.*), built in. For terminal UI apps add de.timokramer/charm.clj to bb.edn :deps."]
-   [#"(?i)async|channel|go block"
-    "Async: clojure.core.async, built in."]
-   [#"(?i)build|uberjar|\bjar\b|deploy|publish"
-    "Builds: clojure.tools.build.api and clojure.tools.deps are built in; run build.clj with bb. Publish with io.github.babashka/deps-deploy in bb.edn :deps."]
-   [#"(?i)\blog"
-    "Logging: taoensso.timbre or clojure.tools.logging, built in."]
-   [#"(?i)rewrite|parse clojure|edamame"
-    "Reading and rewriting Clojure code: rewrite-clj.zip, edamame.core, built in."]
-   [#"(?i)\btest|spec\b|generative|property"
-    "Tests: clojure.test, clojure.test.check; specs: clojure.spec.alpha. Built in."]
-   [#"(?i)sqlite|postgres|duckdb|database|\bsql\b|jdbc"
-    "Databases are not built in and JDBC drivers do not work. Add io.github.babashka/babashka.sqlite, babashka.postgres or babashka.duckdb (built on babashka.ffi) to bb.edn :deps; see https://github.com/babashka/skills."]
-   [#"(?i)watch|filewatch|inotify"
-    "File watching is not built in: add io.github.babashka/filewatcher to bb.edn :deps."]
-   [#"(?i)exit|status code"
-    "To exit with a code, throw (ex-info \"message\" {:babashka/exit 2}) rather than calling System/exit."]
-   [#"(?i)nrepl|repl"
-    "nREPL client: bb repl --connect [addr] -e '(code)' from the shell, or the built-in nrepl.core in a script. Do not write a bencode client."]])
+(def categories
+  "[name summary match hint key-vars-and-classes]"
+  [["json" "JSON" #"(?i)json"
+    "cheshire.core or clojure.data.json."
+    '[cheshire.core/parse-string cheshire.core/generate-string cheshire.core/parse-stream
+      clojure.data.json/read-str clojure.data.json/write-str]]
+   ["edn" "EDN and printing data" #"(?i)\bedn\b|pretty.?print|pprint"
+    "clojure.edn reads EDN safely; pr-str and clojure.pprint write it."
+    '[clojure.edn/read-string clojure.edn/read clojure.core/pr-str clojure.pprint/pprint]]
+   ["yaml" "YAML" #"(?i)yaml|yml"
+    "clj-yaml.core parses YAML 1.1: yes/no/on/off become booleans, 010 is octal, 12:30 is 750. Quote such values to keep strings."
+    '[clj-yaml.core/parse-string clj-yaml.core/generate-string]]
+   ["csv" "CSV" #"(?i)csv"
+    "clojure.data.csv."
+    '[clojure.data.csv/read-csv clojure.data.csv/write-csv]]
+   ["xml" "XML" #"(?i)xml"
+    "clojure.data.xml."
+    '[clojure.data.xml/parse-str clojure.data.xml/emit-str clojure.data.xml/sexp-as-element]]
+   ["transit" "Transit" #"(?i)transit"
+    "cognitect.transit."
+    '[cognitect.transit/reader cognitect.transit/read cognitect.transit/writer cognitect.transit/write]]
+   ["html" "HTML parsing and generation" #"(?i)html|scrap|jsoup|dom\b|css selector"
+    "Parse HTML with Jsoup: (import '[org.jsoup Jsoup]) (Jsoup/parse s). Not a pod and not regexes. Generate HTML with hiccup2.core."
+    '[org.jsoup.Jsoup hiccup2.core/html]]
+   ["markdown" "Markdown" #"(?i)markdown"
+    "To HTML: (str (hiccup2.core/html (nextjournal.markdown/->hiccup md)))."
+    '[nextjournal.markdown/parse nextjournal.markdown/->hiccup]]
+   ["templates" "Text templates" #"(?i)template|selmer"
+    "selmer.parser."
+    '[selmer.parser/render selmer.parser/render-file]]
+   ["strings" "Strings and regexes" #"(?i)string|regex|\bsplit|replace"
+    "clojure.string and the regex functions in clojure.core."
+    '[clojure.string/split clojure.string/join clojure.string/replace clojure.string/includes?
+      clojure.string/split-lines clojure.core/re-find clojure.core/re-seq]]
+   ["files" "Files, directories and paths" #"(?i)file|director|path|glob|\bfs\b"
+    "babashka.fs; clojure.java.io for readers and writers."
+    '[babashka.fs/glob babashka.fs/list-dir babashka.fs/exists? babashka.fs/read-all-lines
+      babashka.fs/create-dirs babashka.fs/delete-tree babashka.fs/copy babashka.fs/with-temp-dir
+      clojure.java.io/reader]]
+   ["processes" "Shell commands and processes" #"(?i)process|shell|subprocess|spawn|\bexec"
+    "babashka.process. shell throws on a non-zero exit; process does not."
+    '[babashka.process/shell babashka.process/process babashka.process/destroy-tree babashka.fs/which]]
+   ["http" "HTTP client and server" #"(?i)http|request|websocket|rest\b|\burl\b"
+    "Client babashka.http-client (websockets: babashka.http-client.websocket), server org.httpkit.server."
+    '[babashka.http-client/get babashka.http-client/post babashka.http-client/request
+      babashka.http-client.websocket/websocket org.httpkit.server/run-server]]
+   ["cli" "Command line arguments" #"(?i)\bcli\b|command.?line|args|argv|option pars"
+    "babashka.cli."
+    '[babashka.cli/parse-opts babashka.cli/parse-args babashka.cli/dispatch]]
+   ["time" "Dates and times" #"(?i)\bdate|\btime\b|instant|duration"
+    "java.time classes through interop."
+    '[java.time.LocalDate java.time.Instant java.time.Duration java.time.format.DateTimeFormatter]]
+   ["async" "Concurrency and channels" #"(?i)async|channel|go block|concurren"
+    "clojure.core.async; future and promise work too."
+    '[clojure.core.async/chan clojure.core.async/go clojure.core.async/<!! clojure.core.async/>!!
+      clojure.core.async/thread clojure.core.async/alts!]]
+   ["testing" "Tests and specs" #"(?i)\btest|spec\b|generative|property"
+    "clojure.test, clojure.test.check, clojure.spec.alpha."
+    '[clojure.test/deftest clojure.test/is clojure.test/run-tests clojure.test.check/quick-check
+      clojure.spec.alpha/def clojure.spec.alpha/valid? clojure.spec.alpha/explain]]
+   ["logging" "Logging" #"(?i)\blog"
+    "taoensso.timbre or clojure.tools.logging."
+    '[taoensso.timbre/info taoensso.timbre/set-min-level! clojure.tools.logging/info]]
+   ["code" "Reading and rewriting Clojure code" #"(?i)rewrite|parse clojure|edamame|zipper"
+    "rewrite-clj keeps whitespace and comments; edamame parses to data."
+    '[rewrite-clj.zip/of-file rewrite-clj.zip/find-value rewrite-clj.zip/replace rewrite-clj.zip/root-string
+      edamame.core/parse-string-all]]
+   ["deps" "Dependencies and the classpath" #"(?i)\bdeps\b|depend|classpath|librar"
+    "Built-in libraries need no :deps. Add others in bb.edn :deps or with add-deps."
+    '[babashka.deps/add-deps babashka.classpath/add-classpath]]
+   ["tasks" "bb.edn tasks" #"(?i)\btasks?\b|bb\.edn"
+    "Define tasks under :tasks in bb.edn and run them with bb <task>."
+    '[babashka.tasks/shell babashka.tasks/run babashka.tasks/clojure]]
+   ["build" "Builds, jars and publishing" #"(?i)build|uberjar|\bjar\b|deploy|publish"
+    "Run a tools.build build.clj with bb. Publish with io.github.babashka/deps-deploy in bb.edn :deps."
+    '[clojure.tools.build.api/jar clojure.tools.build.api/uber]]
+   ["ffi" "Calling C libraries" #"(?i)ffi|\bc lib|native lib|shared lib"
+    "babashka.ffi."
+    '[babashka.ffi/load-library babashka.ffi/defcfn babashka.ffi/cfn]]
+   ["terminal" "Terminal input and UI" #"(?i)terminal|tui|jline|readline"
+    "babashka.terminal and JLine (org.jline.*). For terminal UI apps add de.timokramer/charm.clj to bb.edn :deps."
+    '[babashka.terminal/tty?]]
+   ["databases" "Databases" #"(?i)sqlite|postgres|duckdb|database|\bsql\b|jdbc"
+    "Not built in, and JDBC drivers do not work. Add io.github.babashka/babashka.sqlite, babashka.postgres or babashka.duckdb (built on babashka.ffi) to bb.edn :deps; see https://github.com/babashka/skills."
+    []]
+   ["watch" "Watching files" #"(?i)watch|filewatch|inotify"
+    "Not built in: add io.github.babashka/filewatcher to bb.edn :deps."
+    []]
+   ["exit" "Exit codes" #"(?i)exit|status code"
+    "Throw (ex-info \"message\" {:babashka/exit 2}) rather than calling System/exit."
+    []]
+   ["nrepl" "nREPL" #"(?i)nrepl|repl"
+    "bb nrepl-server starts one. As a client: bb repl --connect [addr] -e '(code)', or nrepl.core in a script; the repl_connect tool here. Do not write a bencode client."
+    []]])
 
 (defn- hints-for [query]
-  (seq (for [[re hint] task-hints :when (re-find re query)] hint)))
+  (seq (for [[n summary re hint] categories :when (re-find re query)]
+         (str summary " (category " n "): " hint))))
+
+(defn- category-list []
+  (str "Categories (search one by name for its key functions):\n"
+       (str/join "\n" (for [[n summary] categories] (str n " - " summary)))))
+
+(defn- var-line [sym]
+  (if (namespace sym)
+    (do (find-or-require-ns (namespace sym))
+        (let [m (nrepl-sci/lookup (str sym) "user")]
+          (str sym (when-not m " (not found)")
+               (when-let [a (:arglists m)] (str " " (pr-str a)))
+               (when-let [d (first-line (:doc m))]
+                 ;; markdown links cost context and say little here
+                 (str "\n    " (-> d
+                                  (str/replace #"\[([^\]]+)\]\(\S+\)" "$1")
+                                  (str/replace #"\[\[([^\]]+)\]\]" "$1")))))))
+    (str sym " (class; doc shows its members)")))
+
+(defn- category-detail [[n summary _ hint syms]]
+  (str "## " n ": " summary "\n" hint
+       (when (seq syms)
+         (str "\n\n" (str/join "\n" (map var-line syms))))
+       "\n\nUse doc for details, or search with a regex for more."))
+
+(declare search-all)
 
 (defn tool-search [{:keys [query limit]}]
+  (let [query (str/trim (str query))
+        category (some #(when (= (str/lower-case query) (first %)) %) categories)]
+    (cond
+      (str/blank? query) (category-list)
+      category (category-detail category)
+      :else (search-all query limit))))
+
+(defn- search-all [query limit]
   (let [limit (or limit 20)
         re (query->regex query)
         nss (->> (all-ns) (map ns-name) (map str) (filter #(re-find re %)) sort (take limit))
@@ -818,11 +905,10 @@
 
 (def tools
   [{:name "search"
-    :description "Catch-all search of this bb's namespaces, vars (names and docstrings) and Java classes, plus task hints. Start here. Query is a case-insensitive regex or text."
+    :description "Catch-all search of this bb's namespaces, vars (names and docstrings) and Java classes, plus task hints. Start here. Query is a case-insensitive regex or text; empty lists task categories, a category name shows its key functions."
     :inputSchema {:type "object"
                   :properties {:query {:type "string" :description "e.g. \"json\", \"parse.*date\""}
-                               :limit {:type "integer" :description "Per section (default 20)"}}
-                  :required ["query"]}
+                               :limit {:type "integer" :description "Per section (default 20)"}}}
     :fn tool-search}
    {:name "apropos"
     :description "Vars whose name matches a case-insensitive regex, with their first docstring line."
