@@ -29,28 +29,51 @@
                 {:jsonrpc "2.0" :id 2 :method "tools/list"}
                 (call 3 "doc" {:symbol "clojure.string/join"})
                 (call 4 "search" {:query "glob"})
-                (call 5 "eval" {:code "(println :printed) (def x 41)"})
-                (call 6 "eval" {:code "(inc x)"})
+                (call 5 "eval_persist" {:code "(println :printed) (def x 41) (defn f [] x)"})
+                (call 6 "eval_persist" {:code "(inc x)"})
                 (call 7 "eval" {:code "(/ 1 0)"})
                 (call 8 "list_classes" {:filter "java.time.LocalDate$"})
-                {:jsonrpc "2.0" :id 9 :method "no/such-method"})]
+                {:jsonrpc "2.0" :id 9 :method "no/such-method"}
+                (call 10 "eval" {:code "(def x 1) (def y 2) [(f) y]"})
+                (call 11 "eval" {:code "[x (f) (resolve 'y)]"})
+                (call 12 "eval_persist" {:code "(resolve 'x)" :env "other"})
+                (call 13 "isolated_eval" {:code "[(resolve 'x) (str (java.time.LocalDate/of 2026 1 2))]"})
+                (call 14 "eval" {:code "(System/exit 3)"})
+                (call 15 "list_envs" {})
+                (call 16 "search" {:query "html"})
+                (call 17 "about" {}))]
     (testing "a notification gets no response"
-      (is (= #{1 2 3 4 5 6 7 8 9} (set (keys rs)))))
+      (is (= (set (range 1 18)) (set (keys rs)))))
     (testing "initialize"
       (is (= "2025-06-18" (-> (rs 1) :result :protocolVersion)))
       (is (= "babashka" (-> (rs 1) :result :serverInfo :name))))
     (testing "tools/list"
       (is (every? (set (map :name (-> (rs 2) :result :tools)))
                   ["search" "apropos" "find_doc" "doc" "source" "list_namespaces"
-                   "ns_publics" "list_classes" "complete" "eval"])))
+                   "ns_publics" "list_classes" "complete" "eval" "eval_persist"
+                   "isolated_eval" "list_envs" "about"])))
     (testing "doc and search"
       (is (str/includes? (text (rs 3)) "clojure.string/join"))
       (is (str/includes? (text (rs 4)) "babashka.fs/glob")))
-    (testing "eval keeps state, captures output and flags errors"
+    (testing "eval_persist keeps state, captures output and flags errors"
       (is (str/includes? (text (rs 5)) ":printed"))
       (is (str/includes? (text (rs 6)) "42"))
       (is (true? (-> (rs 7) :result :isError)))
       (is (str/includes? (text (rs 7)) "Divide by zero")))
+    (testing "eval sees the environment but discards its changes"
+      (is (str/includes? (text (rs 10)) "[1 2]"))
+      (is (str/includes? (text (rs 11)) "[41 41 nil]")))
+    (testing "environments are isolated"
+      (is (str/includes? (text (rs 12)) "nil"))
+      (is (str/includes? (text (rs 13)) "[nil \"2026-01-02\"]")))
+    (testing "eval refuses to end the server's process"
+      (is (true? (-> (rs 14) :result :isError)))
+      (is (str/includes? (text (rs 14)) ":babashka/exit")))
+    (testing "list_envs, search hints and about"
+      (is (str/includes? (text (rs 15)) "default (ns user)"))
+      (is (str/includes? (text (rs 15)) "other (ns user)"))
+      (is (str/includes? (text (rs 16)) "Jsoup"))
+      (is (str/includes? (text (rs 17)) "babashka")))
     (testing "classes"
       (is (str/includes? (text (rs 8)) "java.time.LocalDate")))
     (testing "unknown method"

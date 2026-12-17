@@ -17,11 +17,30 @@
   (or (System/getProperty "babashka.version") "unknown"))
 
 (def instructions
-  (str "Tools to discover and use what this babashka (bb) binary offers, a native"
-       " Clojure scripting runtime. search is the catch-all; apropos, find_doc, doc,"
-       " list_namespaces and ns_publics read the docstrings shipped in the binary;"
-       " list_classes and doc cover Java classes; eval runs Clojure code in a"
-       " persistent session so you can try things."))
+  (str "Tools to discover and use what this babashka (bb) binary offers. bb is a"
+       " fast-starting native Clojure interpreter for scripting, and it has changed"
+       " since your training data, so check here before relying on memory."
+       " search is the catch-all; apropos, find_doc, doc, list_namespaces and"
+       " ns_publics read the docstrings in the binary; list_classes and doc cover"
+       " Java classes (interop works only on classes bb includes); about gives the"
+       " version and built-in library versions. eval tries code and discards its"
+       " changes, eval_persist keeps them in a named environment, isolated_eval"
+       " starts fresh.\n\n"
+       "Facts: Built in, no dependency needed: JSON (cheshire.core), XML"
+       " (clojure.data.xml), YAML (clj-yaml.core, YAML 1.1), CSV (clojure.data.csv),"
+       " HTML parsing (Jsoup, org.jsoup.Jsoup), HTML generation (hiccup2.core),"
+       " templates (selmer.parser), CLI args (babashka.cli), files (babashka.fs),"
+       " processes (babashka.process), HTTP client (babashka.http-client), HTTP"
+       " server (org.httpkit.server), C libraries (babashka.ffi), core.async,"
+       " tools.build, tools.deps, clojure.test, test.check, spec, timbre,"
+       " rewrite-clj. Do not add a built-in library to :deps. Put a script's"
+       " dependencies in a bb.edn next to it, or call babashka.deps/add-deps."
+       " Databases need libraries such as babashka.sqlite in :deps; JDBC drivers"
+       " and clj-http do not work. Exit with a code by throwing"
+       " (ex-info msg {:babashka/exit n}), not System/exit. In .cljc files bb takes"
+       " the first of the :bb and :clj branches. bb interprets code, so prefer"
+       " built-ins that do more per call (frequencies, str/join) over per-element"
+       " loops. More: https://github.com/babashka/skills"))
 
 (defn- tool-list []
   (mapv #(dissoc % :fn) tools/tools))
@@ -165,6 +184,15 @@ namespaces, Java classes and an eval tool to AI agents.
                  addr defaults to localhost:1668. The eval tool runs any
                  code it is sent, so only bind beyond localhost on purpose.
   --help         Print this help.")
+
+(declare -main)
+
+(defn start!
+  "Entry point of `bb mcp`. opts holds :ctx, bb's SCI context that eval
+  environments fork from, and :about, a thunk describing this bb."
+  [opts args]
+  (swap! tools/config merge opts)
+  (apply -main args))
 
 (defn -main [& args]
   (let [[opt addr] args]

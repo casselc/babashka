@@ -11,6 +11,7 @@
             [clojure.repl :as repl]
             [clojure.string :as str]
             [orchard.apropos :as apropos]
+            [sci.core :as sci]
             [rewrite-clj.node :as node]
             [rewrite-clj.parser :as parser]))
 
@@ -266,6 +267,62 @@
                             (when ns (str " (" ns ")")))))
       (str "No completions for " (pr-str prefix) "."))))
 
+;;;; what to use for common tasks
+;;
+;; Docstrings can't say "for HTML use Jsoup", so search checks these first.
+;; Facts from the babashka agent skill, https://github.com/babashka/skills
+
+(def task-hints
+  [[#"(?i)html|scrap|jsoup|dom\b|css selector"
+    "Parse HTML with Jsoup, built in: (import '[org.jsoup Jsoup]) (Jsoup/parse s). Not a pod and not regexes. Generate HTML with hiccup2.core."]
+   [#"(?i)xml"
+    "XML: clojure.data.xml, built in."]
+   [#"(?i)json"
+    "JSON: cheshire.core or clojure.data.json, built in."]
+   [#"(?i)yaml|yml"
+    "YAML: clj-yaml.core, built in. It parses YAML 1.1: yes/no/on/off become booleans, 010 is octal, 12:30 is 750. Quote such values to keep strings."]
+   [#"(?i)csv"
+    "CSV: clojure.data.csv, built in."]
+   [#"(?i)transit"
+    "Transit: cognitect.transit, built in."]
+   [#"(?i)markdown"
+    "Markdown to HTML: (str (hiccup2.core/html (nextjournal.markdown/->hiccup md))), built in."]
+   [#"(?i)\bcli\b|command.?line|args|argv|option pars"
+    "Command line arguments: babashka.cli, built in."]
+   [#"(?i)file|director|path|glob|\bfs\b"
+    "Files and directories: babashka.fs, built in."]
+   [#"(?i)process|shell|subprocess|spawn|\bexec"
+    "Processes and shell commands: babashka.process, built in."]
+   [#"(?i)http|request|websocket|rest\b|\burl\b"
+    "HTTP client: babashka.http-client (websockets: babashka.http-client.websocket). HTTP server: org.httpkit.server. All built in."]
+   [#"(?i)template|selmer"
+    "Templates: selmer.parser, built in."]
+   [#"(?i)ffi|\bc lib|native lib|shared lib"
+    "Calling C libraries: babashka.ffi, built in."]
+   [#"(?i)terminal|tui|jline|readline"
+    "Terminal: babashka.terminal and JLine 4 (org.jline.*), built in. For terminal UI apps add de.timokramer/charm.clj to bb.edn :deps."]
+   [#"(?i)async|channel|go block"
+    "Async: clojure.core.async, built in."]
+   [#"(?i)build|uberjar|\bjar\b|deploy|publish"
+    "Builds: clojure.tools.build.api and clojure.tools.deps are built in; run build.clj with bb. Publish with io.github.babashka/deps-deploy in bb.edn :deps."]
+   [#"(?i)\blog"
+    "Logging: taoensso.timbre or clojure.tools.logging, built in."]
+   [#"(?i)rewrite|parse clojure|edamame"
+    "Reading and rewriting Clojure code: rewrite-clj.zip, edamame.core, built in."]
+   [#"(?i)\btest|spec\b|generative|property"
+    "Tests: clojure.test, clojure.test.check; specs: clojure.spec.alpha. Built in."]
+   [#"(?i)sqlite|postgres|duckdb|database|\bsql\b|jdbc"
+    "Databases are not built in and JDBC drivers do not work. Add io.github.babashka/babashka.sqlite, babashka.postgres or babashka.duckdb (built on babashka.ffi) to bb.edn :deps; see https://github.com/babashka/skills."]
+   [#"(?i)watch|filewatch|inotify"
+    "File watching is not built in: add io.github.babashka/filewatcher to bb.edn :deps."]
+   [#"(?i)exit|status code"
+    "To exit with a code, throw (ex-info \"message\" {:babashka/exit 2}) rather than calling System/exit."]
+   [#"(?i)nrepl|repl"
+    "nREPL client: bb repl --connect [addr] -e '(code)' from the shell, or the built-in nrepl.core in a script. Do not write a bencode client."]])
+
+(defn- hints-for [query]
+  (seq (for [[re hint] task-hints :when (re-find re query)] hint)))
+
 (defn tool-search [{:keys [query limit]}]
   (let [limit (or limit 20)
         re (query->regex query)
@@ -279,7 +336,8 @@
         section (fn [title xs f]
                   (when (seq xs)
                     (str "## " title "\n" (str/join "\n" (map f xs)))))
-        out (->> [(section "Namespaces" nss identity)
+        out (->> [(section "Built in for this task" (hints-for query) identity)
+                  (section "Namespaces" nss identity)
                   (section "Vars by name" by-name format-var-entry)
                   (section "Vars by docstring" by-doc format-var-entry)
                   (section "Classes" cls identity)]
@@ -289,34 +347,168 @@
            "\n\nUse doc for details on any of these.")
       (str "Nothing matches " (pr-str query) "."))))
 
-(defonce eval-ns (create-ns 'user))
+;;;; eval environments
+;;
+;; Every evaluation runs in a fork of the context bb mcp started with
+;; (sci/fork copies the namespace table, not the libraries). Forks share
+;; the var objects they inherit, so a run that must not keep its changes
+;; saves the roots of all inherited vars first and puts them back after.
 
-(defn tool-eval [{:keys [code ns timeout_ms]}]
-  (let [target (or (some-> ns find-or-require-ns) eval-ns)
-        res (with-timeout (or timeout_ms 30000)
-              #(with-captured-output*
-                 (fn []
-                   ;; without this, vars defined here would claim this file as theirs
-                   (binding [*ns* target *file* "NO_SOURCE_PATH"]
-                     (let [v (load-string code)]
-                       (binding [*print-length* 100 *print-level* 10]
-                         (let [s (pr-str v)]
-                           (if (< (count s) 100) s (with-out-str (pprint/pprint v))))))))))]
-    (if (= ::timeout res)
-      {:error? true
-       :text (str "Timed out after " (or timeout_ms 30000) " ms. The evaluation was"
-                  " cancelled, but a busy loop may keep running in the background.")}
-      (let [{:keys [value out err error]} res]
-        {:error? (boolean error)
-         :text (truncate
-                (str (when (seq out) (str "--- stdout ---\n" out "\n"))
-                     (when (seq err) (str "--- stderr ---\n" err "\n"))
-                     (if error
-                       (str "--- exception ---\n"
-                            (.getName (class error)) ": " (ex-message error)
-                            (when-let [d (not-empty (ex-data error))]
-                              (str "\n" (pr-str (dissoc d :sci.impl/callstack)))))
-                       (str "--- value ---\n" (str/trimr value)))))}))))
+(defonce config
+  ;; set by babashka.mcp.server: :ctx is bb's SCI context, :about a thunk
+  ;; that describes this bb
+  (atom {}))
+
+(defn tool-about [_]
+  (if-let [about (:about @config)]
+    (about)
+    (str "babashka " (System/getProperty "babashka.version"))))
+
+(defonce ^:private bare-ctx (delay (sci/init {})))
+
+(defn- base-ctx
+  "The context environments fork from. Code is only ever evaluated in
+  forks, so this stays as it was when the server started, apart from
+  namespaces the lookup tools load."
+  []
+  (or (:ctx @config) @bare-ctx))
+
+(defonce ^:private envs (atom {}))
+
+(defn- env!
+  "The named environment, created from the base context on first use."
+  [env-name]
+  (-> (swap! envs (fn [m]
+                    (if (contains? m env-name)
+                      m
+                      (assoc m env-name {:ctx (sci/fork (base-ctx)) :ns 'user}))))
+      (get env-name)))
+
+(defn- ctx-vars [ctx]
+  (for [[_ ns-map] (:namespaces @(:env ctx))
+        [_ v] ns-map
+        :when (var? v)]
+    v))
+
+(defn- save-roots
+  "[var root] of every bound, non-dynamic var ctx can see."
+  [ctx]
+  (into [] (keep (fn [v] (try (when (and (not (:dynamic (meta v))) (bound? v))
+                                [v @v])
+                              (catch Exception _ nil))))
+        (ctx-vars ctx)))
+
+(defn- restore-roots! [saved]
+  (doseq [[v root] saved]
+    (try (when-not (identical? root @v)
+           (alter-var-root v (constantly root)))
+         (catch Exception _ nil))))
+
+(def ^:private exit-classes #{"System" "java.lang.System" "Runtime" "java.lang.Runtime"})
+
+(defn- exits-process?
+  "True when code mentions a call that ends the process, and with it the
+  server: System/exit, Runtime .exit or .halt, babashka.process/exec."
+  [code]
+  (let [forms (try (read-string (str "[" code "\n]")) (catch Exception _ nil))]
+    (boolean
+     (some (fn [x]
+             (and (symbol? x)
+                  (or (and (exit-classes (namespace x)) (#{"exit" "halt"} (name x)))
+                      ('#{.exit .halt} x)
+                      (and (= "exec" (name x))
+                           (some-> (namespace x) (str/ends-with? "process"))))))
+           (tree-seq coll? seq forms)))))
+
+;; one evaluation at a time: environments share the vars they inherit
+(defonce ^:private eval-permit (java.util.concurrent.Semaphore. 1))
+
+(defn- format-value [v]
+  (binding [*print-length* 100 *print-level* 10]
+    (let [s (pr-str v)]
+      (if (< (count s) 100) s (with-out-str (pprint/pprint v))))))
+
+(defn- run-eval
+  "Evaluates code in ctx starting in namespace ns-sym. With keep? false,
+  restores the roots of inherited vars afterwards. Returns the tool result."
+  [{:keys [ctx ns-sym code timeout keep? label on-ns]}]
+  (cond
+    (exits-process? code)
+    {:error? true
+     :text (str "Refused: this code would end the process, and with it the MCP server"
+                " (System/exit, Runtime .exit/.halt or babashka.process/exec)."
+                " To signal failure, throw (ex-info \"message\" {:babashka/exit 1}) instead.")}
+
+    (not (.tryAcquire ^java.util.concurrent.Semaphore eval-permit
+                      (long timeout) java.util.concurrent.TimeUnit/MILLISECONDS))
+    {:error? true
+     :text (str "Another evaluation is still running after " timeout " ms. Try again later.")}
+
+    :else
+    (let [res (with-timeout timeout
+                #(let [saved (when-not keep? (save-roots ctx))]
+                   (try
+                     (with-captured-output*
+                       (fn []
+                         (let [start (or (sci/find-ns ctx ns-sym)
+                                         (do (sci/eval-string* ctx (str "(require '" ns-sym ")"))
+                                             (sci/find-ns ctx ns-sym)))
+                               ;; without this, vars defined here would claim this file as theirs
+                               {:keys [val ns]} (binding [*file* "NO_SOURCE_PATH"]
+                                                  (sci/eval-string+ ctx code {:ns start}))]
+                           (when on-ns (on-ns (ns-name ns)))
+                           {:value (format-value val) :ns (ns-name ns)})))
+                     (finally
+                       (when saved (restore-roots! saved))
+                       (.release ^java.util.concurrent.Semaphore eval-permit)))))]
+      (if (= ::timeout res)
+        {:error? true
+         :text (str "Timed out after " timeout " ms. The evaluation was cancelled,"
+                    " but a busy loop may keep running in the background"
+                    " and hold up the next evaluation.")}
+        (let [{:keys [value out err error]} res]
+          {:error? (boolean error)
+           :text (truncate
+                  (str (when (seq out) (str "--- stdout ---\n" out "\n"))
+                       (when (seq err) (str "--- stderr ---\n" err "\n"))
+                       (if error
+                         (str "--- exception ---\n"
+                              (.getName (class error)) ": " (ex-message error)
+                              (when-let [d (not-empty (ex-data error))]
+                                (str "\n" (pr-str (dissoc d :sci.impl/callstack)))))
+                         (str "--- value ---\n" (str/trimr (:value value))))
+                       "\n--- " label (when-let [n (:ns value)] (str ", ns " n)) " ---"))})))))
+
+(defn- eval-in-env [{:keys [code env ns timeout_ms]} keep?]
+  (let [env-name (or env "default")
+        {:keys [ctx] :as e} (env! env-name)]
+    (run-eval {:ctx (if keep? ctx (sci/fork ctx))
+               :ns-sym (symbol (or ns (:ns e)))
+               :code code
+               :timeout (or timeout_ms 30000)
+               :keep? keep?
+               :label (str "env " env-name (when-not keep? ", changes discarded"))
+               :on-ns (when (and keep? (nil? ns))
+                        #(swap! envs assoc-in [env-name :ns] %))})))
+
+(defn tool-eval [args] (eval-in-env args false))
+
+(defn tool-eval-persist [args] (eval-in-env args true))
+
+(defn tool-isolated-eval [{:keys [code ns timeout_ms]}]
+  (run-eval {:ctx (sci/fork (base-ctx))
+             :ns-sym (symbol (or ns "user"))
+             :code code
+             :timeout (or timeout_ms 30000)
+             :keep? false
+             :label "fresh environment, discarded"}))
+
+(defn tool-list-envs [_]
+  (let [es @envs]
+    (if (seq es)
+      (str/join "\n" (for [[n {:keys [ns]}] (sort-by key es)]
+                       (str n " (ns " ns ")")))
+      "No environments yet. eval and eval_persist create \"default\" on first use.")))
 
 ;;;; tool table
 
@@ -384,12 +576,38 @@
                   :required ["prefix"]}
     :fn tool-complete}
    {:name "eval"
-    :description "Evaluate Clojure code with babashka and return the value (pretty printed) plus captured stdout and stderr. State persists between calls: defs, requires and aliases stay in the namespace (default user). Use it to try things out or to do work with bb's libraries (babashka.fs, babashka.process, babashka.http-client, cheshire, etc). Code runs with the same permissions as this server."
+    :description "Try Clojure code with babashka: returns the value (pretty printed) plus captured stdout and stderr, then throws away the changes to the environment (defs, requires, aliases, namespace switches, redefined vars). Effects outside the interpreter, such as files, processes, atoms and defmethod on existing multimethods, still happen. Use eval_persist to keep changes. Code runs with the same permissions as this server; do not call System/exit, throw (ex-info msg {:babashka/exit n}) instead."
+    :inputSchema {:type "object"
+                  :properties {:code {:type "string" :description "One or more Clojure forms; the value of the last is returned"}
+                               :env {:type "string" :description "Environment to start from (default \"default\"); see eval_persist"}
+                               :ns {:type "string" :description "Namespace to evaluate in (default: the environment's current namespace, initially user)"}
+                               :timeout_ms {:type "integer" :description "Default 30000"}}
+                  :required ["code"]}
+    :fn tool-eval}
+   {:name "eval_persist"
+    :description "Evaluate Clojure code with babashka and keep its changes in a named environment, REPL style: defs, requires, aliases and the current namespace (after in-ns or ns) are there for the next eval or eval_persist with the same env. Environments are isolated from each other and are created on first use from babashka's state when the server started. The lookup tools (doc, apropos, source...) do not see environment definitions; evaluate (clojure.repl/doc my-fn) instead. Returns the value plus captured stdout and stderr."
+    :inputSchema {:type "object"
+                  :properties {:code {:type "string" :description "One or more Clojure forms; the value of the last is returned"}
+                               :env {:type "string" :description "Environment name (default \"default\")"}
+                               :ns {:type "string" :description "Namespace to evaluate in (default: the environment's current namespace, initially user)"}
+                               :timeout_ms {:type "integer" :description "Default 30000"}}
+                  :required ["code"]}
+    :fn tool-eval-persist}
+   {:name "isolated_eval"
+    :description "Evaluate Clojure code in a fresh environment, as babashka was when the server started, and throw the environment away afterwards. Nothing from earlier eval_persist calls is visible. Returns the value plus captured stdout and stderr."
     :inputSchema {:type "object"
                   :properties {:code {:type "string" :description "One or more Clojure forms; the value of the last is returned"}
                                :ns {:type "string" :description "Namespace to evaluate in (default user)"}
                                :timeout_ms {:type "integer" :description "Default 30000"}}
                   :required ["code"]}
-    :fn tool-eval}])
+    :fn tool-isolated-eval}
+   {:name "list_envs"
+    :description "Eval environments that exist, with the current namespace of each."
+    :inputSchema {:type "object" :properties {}}
+    :fn tool-list-envs}
+   {:name "about"
+    :description "This babashka's version, build features and the versions of its built-in libraries (like bb describe and bb print-deps). Check it before claiming bb lacks a feature."
+    :inputSchema {:type "object" :properties {}}
+    :fn tool-about}])
 
 (def tools-by-name (into {} (map (juxt :name identity)) tools))

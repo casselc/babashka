@@ -387,7 +387,13 @@ Use bb run --help to show this help output.
   stdin closes (stdio) or forever (--http)."
   [ctx args]
   (sci/eval-form ctx '(require 'babashka.mcp.server))
-  (sci/eval-form ctx (list 'apply 'babashka.mcp.server/-main (list 'quote args))))
+  (let [opts {:ctx ctx
+              :about (fn []
+                       (str (with-out-str (print-describe))
+                            "\n;; built-in libraries (bb print-deps)\n"
+                            (with-out-str (print-deps/print-deps "deps"))))}]
+    (sci/eval-form ctx (list 'babashka.mcp.server/start!
+                             (list 'quote opts) (list 'quote args)))))
 
 (defn start-nrepl! [address]
   (let [opts (nrepl-server/parse-opt address)
