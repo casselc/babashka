@@ -1202,7 +1202,6 @@
                :label "fresh environment, discarded"})))
 
 (defn tool-eval-status [{:keys [id wait_ms]}]
-  (progress/release!)
   (if-not id
     (if-let [js (seq (sort-by #(parse-long (key %)) @jobs))]
       (str (str/join "\n" (for [[id j] js :let [{:keys [label started finished] :as v} @j]]
