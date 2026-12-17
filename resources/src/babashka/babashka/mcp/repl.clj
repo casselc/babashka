@@ -3,7 +3,8 @@
   nREPL server (bb, JVM Clojure, shadow-cljs...) and prepl servers. Each
   connection has a name, so an agent can keep several open at once and
   evaluate in the process where the work lives."
-  (:require [babashka.mcp.repair :as repair]
+  (:require [babashka.mcp.progress :as progress]
+            [babashka.mcp.repair :as repair]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -116,7 +117,26 @@
                  (when (some #{"need-input"} status)
                    (doall (nrepl/message session {:op "stdin" :stdin ""}))))
                ::done)]
-    (if (= ::done (deref work timeout ::timeout))
+    (if (= ::done (let [start (System/currentTimeMillis)
+                        seen (atom [0 0])]
+                    ;; report new output each interval while waiting
+                    (loop []
+                      (let [left (- (+ start timeout) (System/currentTimeMillis))
+                            r (deref work (max 0 (min left progress/interval-ms)) ::pending)]
+                        (cond
+                          (not= ::pending r) r
+                          (<= left progress/interval-ms) ::timeout
+                          :else
+                          (let [{:keys [out err]} @acc
+                                [so se] @seen
+                                elapsed (- (System/currentTimeMillis) start)]
+                            (reset! seen [(count out) (count err)])
+                            (progress/report!
+                             elapsed
+                             (str "running " elapsed " ms"
+                                  (when (> (count out) so) (str "\n" (subs out so)))
+                                  (when (> (count err) se) (str "\n[stderr] " (subs err se)))))
+                            (recur)))))))
       @acc
       (do
         (doall (nrepl/message session {:op "interrupt" :interrupt-id id}))
@@ -147,16 +167,28 @@
 
 (defn- prepl-collect
   "Takes prepl messages until the :ret of sentinel, the stream's end or the
-  deadline. Returns {:msgs :end}, :end being :sentinel, :closed or :timeout."
+  deadline, reporting progress meanwhile. Returns {:msgs :end}, :end being
+  :sentinel, :closed or :timeout."
   [^LinkedBlockingQueue q sentinel deadline]
-  (loop [msgs []]
-    (let [left (- deadline (System/currentTimeMillis))
-          m (when (pos? left) (.poll q left TimeUnit/MILLISECONDS))]
+  (loop [msgs [] reported 0 last-report (System/currentTimeMillis) started (System/currentTimeMillis)]
+    (let [t (System/currentTimeMillis)
+          left (- deadline t)
+          m (when (pos? left) (.poll q (min left progress/interval-ms) TimeUnit/MILLISECONDS))]
       (cond
+        (and (nil? m) (pos? (- deadline (System/currentTimeMillis))))
+        (if (>= (- (System/currentTimeMillis) last-report) progress/interval-ms)
+          (do (progress/report!
+               (- (System/currentTimeMillis) started)
+               (str "running " (- (System/currentTimeMillis) started) " ms"
+                    (let [new (drop reported msgs)
+                          text (apply str (keep #(when (#{:out :err} (:tag %)) (:val %)) new))]
+                      (when (seq text) (str "\n" text)))))
+              (recur msgs (count msgs) (System/currentTimeMillis) started))
+          (recur msgs reported last-report started))
         (nil? m) {:msgs msgs :end :timeout}
         (= ::closed m) {:msgs msgs :end :closed}
         (and (= :ret (:tag m)) (= (pr-str sentinel) (:val m))) {:msgs msgs :end :sentinel :ns (:ns m)}
-        :else (recur (conj msgs m))))))
+        :else (recur (conj msgs m) reported last-report started)))))
 
 (defn- sentinel [] (keyword "babashka.mcp.repl" (str "done-" (java.util.UUID/randomUUID))))
 

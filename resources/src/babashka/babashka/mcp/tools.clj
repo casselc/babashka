@@ -5,6 +5,7 @@
   them, so tools can be added or swapped here without touching the
   protocol code."
   (:require [babashka.classes :as classes]
+            [babashka.mcp.progress :as progress]
             [babashka.mcp.repair :as repair]
             [babashka.nrepl.impl.sci :as nrepl-sci]
             [clojure.java.io :as io]
@@ -50,14 +51,14 @@
 
 (defn with-captured-output*
   "Runs f, returning {:value :out :err :error}. Output printed through
-  *out* and *err* is captured so it can never reach the protocol stream."
-  [f]
-  (let [out (java.io.StringWriter.)
-        err (java.io.StringWriter.)
-        res (binding [*out* out *err* err]
+  *out* and *err* is captured, into out and err when given, so it can
+  never reach the protocol stream."
+  ([f] (with-captured-output* f (java.io.StringWriter.) (java.io.StringWriter.)))
+  ([f out err]
+  (let [res (binding [*out* out *err* err]
               (try {:value (f)}
                    (catch Throwable e {:error e})))]
-    (assoc res :out (str out) :err (str err))))
+    (assoc res :out (str out) :err (str err)))))
 
 (defn- with-timeout
   "Runs f on another thread. Returns its result, or ::timeout after ms."
@@ -675,6 +676,13 @@
                       (not keep?) (assoc :unrestricted false))
             saved (atom nil)
             at-row (atom nil)
+            out-w (java.io.StringWriter.)
+            err-w (java.io.StringWriter.)
+            seen-out (atom 0)
+            seen-err (atom 0)
+            form-at (fn []
+                      (when-let [row @at-row]
+                        (str "line " row ": " (str/trim (nth (str/split-lines code) (dec row) "")))))
             fut (future
                   (try
                     (reset! saved (when-not keep? (save-state ctx)))
@@ -693,7 +701,8 @@
                                 {:keys [val ns]} (binding [*file* (or file "NO_SOURCE_PATH")]
                                                    (eval-chunks run-ctx code start at-row))]
                             (when on-ns (on-ns (ns-name ns)))
-                            {:value (format-value val) :ns (ns-name ns)})))
+                            {:value (format-value val) :ns (ns-name ns)}))
+                        out-w err-w)
                        :mutators mutators))
                     (finally
                       (reset! eval-deadline Long/MAX_VALUE)
@@ -703,9 +712,21 @@
                       (reset! eval-holder nil)
                       (.release ^java.util.concurrent.Semaphore eval-permit))))
             ;; preparing gets its own allowance, running gets timeout plus a second to wind down
+            last-report (atom (now))
             res (loop []
                   (let [r (deref fut 100 ::pending)
                         t (now)]
+                    (when (and (= ::pending r) (>= (- t @last-report) progress/interval-ms))
+                      (reset! last-report t)
+                      (progress/report!
+                       (- t asked)
+                       (str (if (realized? run-start)
+                              (str "running " (- t @run-start) " ms" (some->> (form-at) (str ", ")))
+                              (str "preparing " (- t acquired) " ms"))
+                            (let [o (progress/new-output out-w seen-out)
+                                  e (progress/new-output err-w seen-err)]
+                              (str (when (seq o) (str "\n" o))
+                                   (when (seq e) (str "\n[stderr] " e)))))))
                     (cond
                       (not= ::pending r) r
                       (and (realized? run-start) (> t (+ @run-start timeout 1000))) ::timeout
@@ -723,13 +744,13 @@
            :text (str "Timed out: "
                       (if (realized? run-start)
                         (str "the code ran " (:run ph) " ms and was stopped (timeout_ms " timeout ")."
-                             (when-let [row @at-row]
-                               (str " It was in the form at line " row ": "
-                                    (str/trim (nth (str/split-lines code) (dec row) "")) ".")))
+                             (some->> (form-at) (str " It was in the form at ") (#(str % "."))))
                         (str "preparing the environment took " (:prep ph) " ms, so the code never started."))
                       " Time spent: " (timing ph) "."
                       " A blocking Java call that ignores interrupts may keep running"
-                      " in the background and hold the eval lock.")}
+                      " in the background and hold the eval lock."
+                      (when (seq (str out-w)) (str "\n--- stdout so far ---\n" (truncate (str out-w))))
+                      (when (seq (str err-w)) (str "\n--- stderr so far ---\n" (truncate (str err-w)))))}
           (let [{:keys [value out err error mutators]} res]
             {:error? (boolean error)
              :ran? true

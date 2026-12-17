@@ -45,3 +45,20 @@
     (is (str/includes? t "--- exit 3"))
     (is (str/includes? t ":out (a b)"))
     (is (str/includes? t ":err"))))
+
+(deftest progress-notifications-test
+  (let [out (tu/bb (json/generate-string
+                    {:jsonrpc "2.0" :id 1 :method "tools/call"
+                     :params {:name "eval" :_meta {:progressToken "p1"}
+                              :arguments {:code "(dotimes [i 3] (println :tick i) (Thread/sleep 600)) :done"}}})
+                   "mcp")
+        msgs (map #(json/parse-string % true) (remove str/blank? (str/split-lines out)))
+        notes (filter #(= "notifications/progress" (:method %)) msgs)]
+    (testing "a long eval reports progress with its new output"
+      (is (seq notes))
+      (is (every? #(= "p1" (-> % :params :progressToken)) notes))
+      (is (apply < 0 (map #(-> % :params :progress) notes)))
+      (is (some #(str/includes? (-> % :params :message) ":tick") notes)))
+    (testing "the result still comes last"
+      (is (= 1 (:id (last msgs))))
+      (is (str/includes? (-> (last msgs) :result :content first :text) ":done")))))

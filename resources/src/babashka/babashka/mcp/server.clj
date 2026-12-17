@@ -2,7 +2,8 @@
   "A Model Context Protocol server for babashka, started by `bb mcp`. It
   speaks JSON-RPC over stdio (the default) or over Streamable HTTP
   (`bb mcp --http [addr]`), and serves the tools in babashka.mcp.tools."
-  (:require [babashka.mcp.repair :as repair]
+  (:require [babashka.mcp.progress :as progress]
+            [babashka.mcp.repair :as repair]
             [babashka.mcp.repl :as repl]
             [babashka.mcp.script :as script]
             [babashka.mcp.tools :as tools]
@@ -58,14 +59,25 @@
 (defn- text-result [text error?]
   {:content [{:type "text" :text (str text)}] :isError (boolean error?)})
 
-(defn- call-tool [{:keys [name arguments]}]
+;; sends a JSON-RPC notification to the client while a request is being
+;; handled; set by serve-stdio! (Streamable HTTP answers with one JSON body)
+(defonce ^:private notify (atom nil))
+
+(defn- progress-fn [token]
+  (when-let [send! (and (some? token) @notify)]
+    (fn [p message]
+      (send! {:jsonrpc "2.0" :method "notifications/progress"
+              :params {:progressToken token :progress p :message message}}))))
+
+(defn- call-tool [{:keys [name arguments] :as params}]
   (when-let [{f :fn schema :inputSchema} (some #(when (= name (:name %)) %) (active-tools))]
     (let [args (or arguments {})
           missing (remove #(contains? args (keyword %)) (:required schema))]
       (if (seq missing)
         (text-result (str "Missing required argument(s): " (str/join ", " missing)) true)
         ;; output a tool prints is captured, never sent to the client
-        (let [{:keys [value error]} (tools/with-captured-output* #(f args))]
+        (let [{:keys [value error]} (binding [progress/*report* (progress-fn (get-in params [:_meta :progressToken]))]
+                                      (tools/with-captured-output* #(f args)))]
           (cond
             error (text-result (str "Error: " (.getName (class error)) ": " (ex-message error)) true)
             (map? value) (text-result (:text value) (:error? value))
@@ -126,17 +138,22 @@
   to the process's stdout directly cannot corrupt the protocol stream."
   []
   (let [out *out*
-        real-out System/out]
+        real-out System/out
+        lock (Object.)
+        write! (fn [s] (locking lock
+                         (binding [*out* out]
+                           (println s)
+                           (flush))))]
     (System/setOut System/err)
+    (reset! notify (fn [msg] (write! (json/generate-string msg))))
     (try
       (binding [*out* *err*]
         (doseq [line (line-seq (BufferedReader. *in*))
                 :when (not (str/blank? line))]
           (when-let [resp (handle-json line)]
-            (binding [*out* out]
-              (println resp)
-              (flush)))))
+            (write! resp))))
       (finally
+        (reset! notify nil)
         (System/setOut real-out)))))
 
 ;;;; Streamable HTTP

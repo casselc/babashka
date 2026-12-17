@@ -20,6 +20,7 @@ A preview of the next release can be installed from
 - `bb mcp --tools a,b` and `--disable-tools c,d` choose which tools the server offers
 - `bb mcp`: eval tools repair unbalanced delimiters from the code's indentation (parinfer indent mode, vendored from parinferish) and show what ran; `--no-repair` turns this off. Timeouts say how long was spent waiting for the eval lock, preparing and running
 - `bb mcp`: `run_script` runs a file in a fresh bb process and returns its exit code, stdout and stderr; a timeout names the top-level form that was running
+- `bb mcp`: over stdio, `eval`, `eval_persist`, `isolated_eval` and `repl_eval` send MCP progress notifications each second (elapsed time, current form, new output) when the client passes a progressToken; a timeout returns the output printed so far
 
 ## 1.13.232 (2026-12-16)
 
