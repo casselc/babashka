@@ -1190,10 +1190,36 @@
                            " eval_persist logs its code; eval and isolated_eval do not.")
                       {}))))
 
+(declare log-forms defined-names)
+
+(defn- env-overview
+  "What env-name's log defines, how many evals failed, and what changed
+  since the last export_script that wrote a file."
+  [env-name log]
+  (let [names-in (fn [entries]
+                   (distinct (for [f (log-forms (filter :end-ns entries))
+                                   :when (= :var (first (:key f)))
+                                   n (defined-names (:node f))]
+                               n)))
+        {:keys [count path]} (get-in @envs [env-name :exported])
+        since (when count (drop count log))]
+    (str "Defines: " (or (not-empty (str/join ", " (names-in log))) "nothing yet") "."
+         (let [n (clojure.core/count (remove :end-ns log))]
+           (when (pos? n) (str " " n " failed evals.")))
+         (if path
+           (str " Since the last export (" path "): "
+                (if (seq since)
+                  (str (clojure.core/count since) " evals"
+                       (when-let [ns (seq (names-in since))]
+                         (str ", (re)defining " (str/join ", " ns))) ".")
+                  "no changes."))
+           " Not exported to a file yet."))))
+
 (defn tool-env-history [{:keys [env]}]
   (let [env-name (or env "default")
         log (log-of env-name)]
-    (str "Fiddle log of environment " env-name ", oldest first. export_script writes the"
+    (str (env-overview env-name log) "\n"
+         "Fiddle log of environment " env-name ", oldest first. export_script writes the"
          " successful entries as a script; failed ones are left out, though forms"
          " before the failure did take effect." (trimmed-note env-name) "\n\n"
          (str/join "\n\n"
@@ -1557,12 +1583,18 @@
                   (str/starts-with? (node/string node) "(when (= *file*") [:entry]
                   (loading-heads hn) [:setup node]
                   (and names (#{"def" "defonce"} hn) init-head (not (fn-heads init-head)))
-                  [:def (first names) node]
-                  names [:def (first names)]
+                  [:def (first names) node node]
+                  names [:def (first names) nil node]
                   (or (extending-heads hn) (str/starts-with? (str hn) "def")) [:other]
                   :else [:run node]))
         defs (keep (fn [[k nm]] (when (= :def k) nm)) kinds)
         sel (set (map #(symbol (name (symbol %))) selected))
+        def-nodes (for [[k nm _ n] kinds :when (= :def k)] [nm n])
+        users (fn [d] (for [[nm n] def-nodes
+                            :when (and (not= nm d) (contains? (form-symbols n) d))]
+                        nm))
+        main-node (some (fn [[nm n]] (when (and (sel nm) (= "main" (name nm))) n)) def-nodes)
+        variadic? (some->> main-node node/string (re-find #"\[[^\]]*&"))
         runs (for [[k a b] kinds
                    :let [n (case k :run a :def b nil)]
                    :when n]
@@ -1574,7 +1606,10 @@
          (if selected
            (str "selected: " (str/join ", " (filter sel defs))
                 "\ndependencies pulled in: "
-                (or (not-empty (str/join ", " (remove sel defs))) "none"))
+                (or (not-empty (str/join ", " (for [d (remove sel defs)]
+                                                 (str d (when-let [us (seq (users d))]
+                                                          (str " (used by " (str/join ", " us) ")"))))))
+                    "none"))
            (str "definitions: " (or (not-empty (str/join ", " defs)) "none")))
          (when (seq setup) (str "\nsetup: " (str/join "; " setup)))
          "\nruns when loaded"
@@ -1582,7 +1617,10 @@
            (str " (besides definitions):\n" (str/join "\n" runs))
            ": definitions only")
          (when (some #(= [:entry] %) kinds)
-           "\nentry: when bb runs the file, calls main with the command-line arguments")
+           (str "\nentry: when bb runs the file, calls (apply main *command-line-args*)"
+                (when (and main-node (not variadic?))
+                  (str "\nwarning: main takes no & args, so running the file with arguments"
+                       " throws an arity error. Use (defn main [& args] ...)."))))
          "\n")))
 
 (defn tool-export-script [{:keys [env path last_def_only overwrite vars main]}]
@@ -1631,10 +1669,18 @@
         (if (and (.exists f) (not overwrite))
           {:error? true
            :text (str (.getAbsolutePath f) " exists. Pass overwrite=true to replace it.")}
-          (do (some-> (.getAbsoluteFile f) .getParentFile .mkdirs)
-              (spit f text)
+          (let [dir (.getParentFile (.getAbsoluteFile f))
+                new-dir? (not (.exists dir))
+                replaced? (.exists f)]
+            (.mkdirs dir)
+            (spit f text)
+            (swap! envs update env-name assoc :exported
+                   {:count (count (get-in @envs [env-name :log])) :path (.getAbsolutePath f)})
               (str "Wrote " (count (str/split-lines text)) " lines to " (.getAbsolutePath f)
-                   " (working directory " (System/getProperty "user.dir") "). " summary
+                   (cond replaced? " (replaced the existing file)"
+                         new-dir? (str " (created folder " dir ")"))
+                   ". Relative paths resolve against the server's working directory, "
+                   (System/getProperty "user.dir") ". " summary
                    " Run it with: bb " (.getPath f)
                    "\nThe environment is unchanged. Remember that eval discards REPL state but"
                    " not side effects such as files it wrote.\n"
@@ -1729,7 +1775,7 @@
                   :required ["prefix"]}
     :fn tool-complete}
    {:name "eval"
-    :description "Run code against an environment, then discard its changes: for trying things. Defs, requires, var roots and atoms held by vars are restored and built-ins are read-only; files, processes and deeper state can still change."
+    :description "Run code against an environment, then discard its changes: for trying things. Defs, requires, var roots and atoms held by vars are restored and built-ins are read-only. Not undone: files written, processes started, deeper state."
     :inputSchema {:type "object"
                   :properties {:code {:type "string" :description "Forms; the last value is returned"}
                                :env {:type "string" :description "Environment to start from (default \"default\")"}
@@ -1785,7 +1831,7 @@
                                :path {:type "string" :description "File to write, relative to the server's working directory"}
                                :last_def_only {:type "boolean" :description "Keep only the last definition of each var (best effort)"}
                                :overwrite {:type "boolean" :description "Replace an existing file (default false)"}
-                               :main {:type "string" :description "Entry function, e.g. \"main\"; exports what it needs and ends with (apply main *command-line-args*) when run as a script"}
+                               :main {:type "string" :description "Entry function, e.g. \"main\" for (defn main [& args] ...); exports what it needs and ends with (apply main *command-line-args*)"}
                                :vars {:type "array" :items {:type "string"}
                                       :description "Only these vars, with the definitions they use and their requires, e.g. [\"report\" \"app.core/render\"]"}}}
     :fn tool-export-script}

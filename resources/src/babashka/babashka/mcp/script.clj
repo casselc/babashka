@@ -87,11 +87,13 @@
           out (str out-w)
           err (str err-w)
           killed? (or (= ::timeout exit) (some-> job deref :cancel-at))]
-      {:error? (or killed? (not= 0 exit))
+      ;; a nonzero exit is the script's answer, not a failed tool call
+      {:error? (boolean killed?)
        :text (str (cond
                     (= ::timeout exit) (str "--- timed out after " ms " ms; the process was killed")
                     killed? (str "--- cancelled after " ms " ms; the process was killed")
-                    :else (str "--- exit " exit ", " ms " ms"))
+                    (zero? exit) (str "--- exit 0, " ms " ms")
+                    :else (str "--- exit " exit " (nonzero), " ms " ms"))
                   ", ran " path " in " (System/getProperty "user.dir") " ---"
                   (when (seq out) (str "\n--- stdout ---\n" (truncate out)))
                   (when (seq err) (str "\n--- stderr ---\n" (truncate err)))
@@ -104,7 +106,7 @@
 
 (def tools
   [{:name "run_script"
-    :description "Run a script file in a fresh bb process, e.g. one export_script wrote. Returns the exit code, stdout and stderr."
+    :description "Run a script file in a fresh bb process, e.g. one export_script wrote. Returns the exit code (nonzero is a result, not a tool error), stdout and stderr."
     :inputSchema {:type "object"
                   :properties {:path {:type "string" :description "Relative to the server's working directory"}
                                :args {:type "array" :items {:type "string"}}

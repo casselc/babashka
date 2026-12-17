@@ -41,8 +41,9 @@
         rs (mcp (call 1 "run_script" {:path (str f) :args ["a" "b"]}))
         t (text (rs 1))]
     (.delete f)
-    (is (-> (rs 1) :result :isError))
-    (is (str/includes? t "--- exit 3"))
+    (testing "a nonzero exit is a result, not a tool error"
+      (is (false? (-> (rs 1) :result :isError))))
+    (is (str/includes? t "--- exit 3 (nonzero)"))
     (is (str/includes? t ":out (a b)"))
     (is (str/includes? t ":err"))))
 
@@ -192,3 +193,23 @@
           log (second (re-find #"written to (\S+)\.$" (text (rs 1))))]
       (is log)
       (is (not (.exists (java.io.File. ^String log)))))))
+
+(deftest export-guidance-test
+  (let [dir (str (java.nio.file.Files/createTempDirectory "bb-mcp-guide" (make-array java.nio.file.attribute.FileAttribute 0)))
+        path (str dir "/sub/out.clj")
+        rs (mcp (call 1 "eval_persist" {:env "g" :code "(defn clean [s] s)\n(defn report [] (clean 1))\n(defn main [] (report))"})
+                (call 2 "eval_persist" {:env "g" :code "(/ 1 0)"})
+                (call 3 "export_script" {:env "g" :main "main" :path path})
+                (call 4 "eval_persist" {:env "g" :code "(defn clean [s] (str s))"})
+                (call 5 "env_history" {:env "g"})
+                (call 6 "export_script" {:env "g" :main "main" :path path :overwrite true}))
+        written (text (rs 3))]
+    (testing "the manifest says why each dependency is there and warns about main's arity"
+      (is (str/includes? written "clean (used by report), report (used by main)"))
+      (is (str/includes? written "main takes no & args")))
+    (testing "writing names the folder it created, or the file it replaced"
+      (is (str/includes? written "(created folder "))
+      (is (str/includes? (text (rs 6)) "(replaced the existing file)")))
+    (testing "env_history sums up definitions, failures and changes since the export"
+      (is (str/includes? (text (rs 5)) "Defines: clean, report, main. 1 failed evals."))
+      (is (str/includes? (text (rs 5)) "1 evals, (re)defining clean.")))))
