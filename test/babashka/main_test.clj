@@ -35,6 +35,10 @@
          (parse-opts ["--nrepl-server" "-cp" "src"])))
   (is (= {:nrepl "1667", :classpath "src"}
          (parse-opts ["-cp" "src" "nrepl-server"])))
+  (is (= {:mcp true :command-line-args nil}
+         (parse-opts ["mcp"])))
+  (is (= {:mcp true :command-line-args ["--http" "8080"] :classpath "src"}
+         (parse-opts ["-cp" "src" "mcp" "--http" "8080"])))
   (is (= {:prn true :socket-repl "1666", :expressions ["123"]}
          (parse-opts ["--socket-repl" "-e" "123"])))
   (is (= {:prn true :socket-repl "1666", :expressions ["123"]}
