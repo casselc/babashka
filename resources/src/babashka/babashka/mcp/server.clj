@@ -4,6 +4,7 @@
   (`bb mcp --http [addr]`), and serves the tools in babashka.mcp.tools."
   (:require [babashka.mcp.repair :as repair]
             [babashka.mcp.repl :as repl]
+            [babashka.mcp.script :as script]
             [babashka.mcp.tools :as tools]
             [cheshire.core :as json]
             [clojure.string :as str])
@@ -36,7 +37,7 @@
        " :bb and :clj. bb interprets code, so prefer built-ins that do more per"
        " call over per-element loops. More: https://github.com/babashka/skills"))
 
-(def all-tools (into tools/tools repl/tools))
+(def all-tools (-> tools/tools (into script/tools) (into repl/tools)))
 
 (def ^:private tool-names (mapv :name all-tools))
 
@@ -213,6 +214,7 @@ Tools: " (str/join ", " tool-names)))
   environments fork from, and :about, a thunk describing this bb."
   [opts args]
   (swap! tools/config merge opts)
+  (swap! script/config assoc :bb-path (:bb-path opts))
   (apply -main args))
 
 (defn- parse-tool-names

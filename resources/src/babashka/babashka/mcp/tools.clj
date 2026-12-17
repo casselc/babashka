@@ -8,6 +8,7 @@
             [babashka.mcp.repair :as repair]
             [babashka.nrepl.impl.sci :as nrepl-sci]
             [clojure.java.io :as io]
+            [edamame.core :as edamame]
             [clojure.pprint :as pprint]
             [clojure.repl :as repl]
             [clojure.string :as str]
@@ -577,6 +578,16 @@
 ;; what holds eval-permit: {:label :since}, for messages to those waiting
 (defonce ^:private eval-holder (atom nil))
 
+;; When the running evaluation must stop. It lives here, not in a closure
+;; over each eval's deadline, because functions an evaluation defines keep
+;; the context they were defined in, :interrupt-fn included: a function
+;; from an earlier eval_persist must answer to the current deadline.
+(defonce ^:private eval-deadline (atom Long/MAX_VALUE))
+
+(defn- check-deadline []
+  (when (> (System/currentTimeMillis) @eval-deadline)
+    (throw (ex-info "Evaluation timed out" {::timeout true}))))
+
 (defn- format-value [v]
   (binding [*print-length* 100 *print-level* 10]
     (let [s (pr-str v)]
@@ -591,6 +602,41 @@
                    (and wait (>= wait 50)) (conj (str wait " ms waiting for the eval lock"))
                    (and prep (>= prep 200)) (conj (str prep " ms preparing"))
                    run (conj (str run " ms running")))))
+
+(defn- code-chunks
+  "code cut after each top-level form that has a position, so evaluation
+  can go form by form and a timeout can say where it was. Each chunk is
+  padded with newlines and spaces so line and column numbers stay those of
+  code. The last positioned form keeps whatever follows it, so the value
+  of the last chunk is the value of code. One chunk when code can't be read."
+  [code]
+  (try
+    (let [starts (vec (cons 0 (keep-indexed (fn [i c] (when (= \newline c) (inc i))) code)))
+          offset (fn [r c] (+ (starts (dec r)) (dec c)))
+          located (keep meta (edamame/parse-string-all
+                              code {:all true :read-cond :preserve
+                                    :auto-resolve (constantly 'user)
+                                    :readers (fn [_] identity)}))
+          cuts (concat [0] (map #(offset (:end-row %) (:end-col %)) (butlast located)) [(count code)])]
+      (vec (for [[[a b] {:keys [row]}] (map vector (partition 2 1 cuts) located)
+                 :let [line (count (filter #(<= % a) starts))
+                       col (- a (starts (dec line)))]]
+             {:text (str (str/join (repeat (dec line) \newline))
+                         (str/join (repeat col \space))
+                         (subs code a b))
+              :row row})))
+    (catch Exception _ [{:text code}])))
+
+(defn- eval-chunks
+  "Evaluates code form by form from namespace start, noting each form's row
+  in at. Returns {:val :ns} like sci/eval-string+."
+  [ctx code start at]
+  (let [chunks (code-chunks code)]
+    (reduce (fn [{:keys [ns]} {:keys [text row]}]
+              (reset! at row)
+              (sci/eval-string+ ctx text {:ns ns}))
+            {:ns start}
+            (if (seq chunks) chunks [{:text code}]))))
 
 (defn- run-eval
   "Evaluates code in ctx starting in namespace ns-sym, stopping it after
@@ -622,22 +668,20 @@
             _ (reset! eval-holder {:label label :since acquired})
             phases (atom {:wait (- acquired asked)})
             run-start (promise)
-            deadline (atom Long/MAX_VALUE)
+            _ (reset! eval-deadline Long/MAX_VALUE)
             ;; SCI calls this on every fn and loop entry, so even a busy loop stops
-            run-ctx (cond-> (assoc ctx :interrupt-fn
-                                   (fn []
-                                     (when (> (now) @deadline)
-                                       (throw (ex-info "Evaluation timed out" {::timeout true})))))
+            run-ctx (cond-> (assoc ctx :interrupt-fn check-deadline)
                       ;; built-in vars are read-only when restricted
                       (not keep?) (assoc :unrestricted false))
             saved (atom nil)
+            at-row (atom nil)
             fut (future
                   (try
                     (reset! saved (when-not keep? (save-state ctx)))
                     (let [mutators (when-not keep? (mutators-in ctx ns-sym code))
                           t (now)]
                       (swap! phases assoc :prep (- t acquired))
-                      (reset! deadline (+ t timeout))
+                      (reset! eval-deadline (+ t timeout))
                       (deliver run-start t)
                       (assoc
                        (with-captured-output*
@@ -647,11 +691,12 @@
                                               (sci/find-ns run-ctx ns-sym)))
                                 ;; without this, vars defined here would claim this file as theirs
                                 {:keys [val ns]} (binding [*file* (or file "NO_SOURCE_PATH")]
-                                                   (sci/eval-string+ run-ctx code {:ns start}))]
+                                                   (eval-chunks run-ctx code start at-row))]
                             (when on-ns (on-ns (ns-name ns)))
                             {:value (format-value val) :ns (ns-name ns)})))
                        :mutators mutators))
                     (finally
+                      (reset! eval-deadline Long/MAX_VALUE)
                       (when (realized? run-start)
                         (swap! phases assoc :run (- (now) @run-start)))
                       (some-> @saved restore-state!)
@@ -677,7 +722,10 @@
            :ran? (realized? run-start)
            :text (str "Timed out: "
                       (if (realized? run-start)
-                        (str "the code ran " (:run ph) " ms and was stopped (timeout_ms " timeout ").")
+                        (str "the code ran " (:run ph) " ms and was stopped (timeout_ms " timeout ")."
+                             (when-let [row @at-row]
+                               (str " It was in the form at line " row ": "
+                                    (str/trim (nth (str/split-lines code) (dec row) "")) ".")))
                         (str "preparing the environment took " (:prep ph) " ms, so the code never started."))
                       " Time spent: " (timing ph) "."
                       " A blocking Java call that ignores interrupts may keep running"

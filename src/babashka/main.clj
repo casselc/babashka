@@ -385,12 +385,16 @@ Use bb run --help to show this help output.
 (defn start-socket-repl! [address ctx]
   (socket-repl/start-repl! address ctx))
 
+(declare native-image-executable-name)
+
 (defn start-mcp!
   "Runs the MCP server, bundled as source in babashka.mcp.server, until
   stdin closes (stdio) or forever (--http)."
   [ctx args]
   (sci/eval-form ctx '(require 'babashka.mcp.server))
   (let [opts {:ctx ctx
+              ;; run_script starts this same bb; nil on the JVM, which uses bb on the PATH
+              :bb-path (native-image-executable-name)
               :about (fn []
                        (str (with-out-str (print-describe))
                             "\n;; built-in libraries (bb print-deps)\n"

@@ -19,6 +19,7 @@ A preview of the next release can be installed from
 - `bb mcp`: `repl_connect`, `repl_eval`, `repl_list` and `repl_disconnect` tools attach to running nREPL servers (bb, JVM Clojure, shadow-cljs and others) or prepl servers by name, so an agent can evaluate code in the process where the work lives
 - `bb mcp --tools a,b` and `--disable-tools c,d` choose which tools the server offers
 - `bb mcp`: eval tools repair unbalanced delimiters from the code's indentation (parinfer indent mode, vendored from parinferish) and show what ran; `--no-repair` turns this off. Timeouts say how long was spent waiting for the eval lock, preparing and running
+- `bb mcp`: `run_script` runs a file in a fresh bb process and returns its exit code, stdout and stderr; a timeout names the top-level form that was running
 
 ## 1.13.232 (2026-12-16)
 
