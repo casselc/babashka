@@ -128,3 +128,41 @@
                      "mcp" "--no-hints")]
       (is (str/includes? out "#'user/f"))
       (is (not (str/includes? out "tip:"))))))
+
+(deftest parallel-envs-test
+  (let [rs (mcp (call 1 "eval" {:env "busy" :background true :timeout_ms 4000 :code "(loop [] (recur))"})
+                (call 2 "eval" {:env "other" :code "(+ 1 2)"})
+                (call 3 "isolated_eval" {:code "(+ 2 2)"})
+                (call 4 "eval" {:env "busy" :timeout_ms 300 :code "(+ 3 3)"})
+                (call 5 "list_envs" {})
+                (call 6 "eval_cancel" {:id "1"}))]
+    (testing "a busy environment does not block others"
+      (is (str/includes? (text (rs 2)) "3"))
+      (is (str/includes? (text (rs 3)) "4")))
+    (testing "an eval waiting on its own environment says what holds it"
+      (is (-> (rs 4) :result :isError))
+      (is (str/includes? (text (rs 4)) "env busy"))
+      (is (str/includes? (text (rs 4)) "(job 1)"))
+      (is (str/includes? (text (rs 4)) "other environments")))
+    (testing "list_envs shows the busy environment and where logs are saved"
+      (is (str/includes? (text (rs 5)) "busy: env busy"))
+      (is (str/includes? (text (rs 5)) "This server started")))))
+
+(deftest export-manifest-and-saved-env-test
+  (let [rs (mcp (call 1 "eval_persist" {:env "man" :code "(defn helper [x] (inc x))\n(def setup (println :side))\n(defn report [] (helper 1))\n(println :stale)"})
+                (call 2 "export_script" {:env "man" :vars ["report"]})
+                (call 3 "export_script" {:env "man"})
+                (call 4 "list_envs" {}))
+        selected (text (rs 2))
+        whole (text (rs 3))
+        saved-dir (second (re-find #"saved under (\S+)\." (text (rs 4))))]
+    (testing "a vars preview separates selected vars from dependencies"
+      (is (str/includes? selected "selected: report"))
+      (is (str/includes? selected "dependencies pulled in: helper"))
+      (is (str/includes? selected "runs when loaded: definitions only")))
+    (testing "a whole-log preview flags code that runs at load"
+      (is (str/includes? whole "(println :stale)  [may have side effects: println]"))
+      (is (str/includes? whole "(def setup (println :side))  [may have side effects: println]")))
+    (testing "eval_persist logs are saved to disk"
+      (is saved-dir)
+      (is (str/includes? (slurp (str saved-dir "/man.clj")) "(defn report [] (helper 1))")))))

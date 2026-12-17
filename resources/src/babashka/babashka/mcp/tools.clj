@@ -573,20 +573,30 @@
                            (some-> (namespace x) (str/ends-with? "process"))))))
            (tree-seq coll? seq forms)))))
 
-;; one evaluation at a time: environments share the vars they inherit
-(defonce ^:private eval-permit (java.util.concurrent.Semaphore. 1))
+;; One evaluation at a time per environment; different environments run
+;; side by side. A lock is {:permit :holder :deadline}: :holder says what
+;; holds the permit ({:label :since :job}), for messages to those waiting,
+;; and :deadline is when the running evaluation must stop. The deadline
+;; lives in the lock, not in a closure over each eval's deadline, because
+;; functions an evaluation defines keep the context they were defined in,
+;; :interrupt-fn included: a function from an earlier eval_persist must
+;; answer to the current deadline of its environment. Vars inherited from
+;; the base context are shared by all environments; built-in ones are
+;; read-only in a discarded eval, and a library var changed in one
+;; environment while another discards an eval may be put back.
+(defn- new-lock []
+  {:permit (java.util.concurrent.Semaphore. 1)
+   :holder (atom nil)
+   :deadline (atom Long/MAX_VALUE)})
 
-;; what holds eval-permit: {:label :since}, for messages to those waiting
-(defonce ^:private eval-holder (atom nil))
+(defonce ^:private env-locks (atom {}))
 
-;; When the running evaluation must stop. It lives here, not in a closure
-;; over each eval's deadline, because functions an evaluation defines keep
-;; the context they were defined in, :interrupt-fn included: a function
-;; from an earlier eval_persist must answer to the current deadline.
-(defonce ^:private eval-deadline (atom Long/MAX_VALUE))
+(defn- env-lock [env-name]
+  (-> (swap! env-locks #(if (contains? % env-name) % (assoc % env-name (new-lock))))
+      (get env-name)))
 
-(defn- check-deadline []
-  (when (> (System/currentTimeMillis) @eval-deadline)
+(defn- check-deadline [deadline]
+  (when (> (System/currentTimeMillis) @deadline)
     (throw (ex-info "Evaluation timed out" {::timeout true}))))
 
 (defn- format-value [v]
@@ -650,8 +660,9 @@
   save-state) and notes state-changing calls it can't vouch for. Returns
   the tool result. Waiting for the eval lock and preparing are timed
   separately from running, and messages say which took the time."
-  [{:keys [ctx ns-sym code timeout keep? label on-ns file note]}]
-  (let [asked (now)]
+  [{:keys [ctx ns-sym code timeout keep? label on-ns file note lock]}]
+  (let [asked (now)
+        {:keys [permit holder deadline]} (or lock (new-lock))]
     (cond
       (exits-process? code)
       {:error? true
@@ -659,27 +670,30 @@
                   " (System/exit, Runtime .exit/.halt or babashka.process/exec)."
                   " To signal failure, throw (ex-info \"message\" {:babashka/exit 1}) instead.")}
 
-      (not (.tryAcquire ^java.util.concurrent.Semaphore eval-permit
+      (not (.tryAcquire ^java.util.concurrent.Semaphore permit
                         (long timeout) java.util.concurrent.TimeUnit/MILLISECONDS))
       {:error? true
-       :text (str "Not started: waited " (- (now) asked) " ms for the eval lock"
-                  (when-let [{h :label since :since} @eval-holder]
-                    (str ", which " h " has held for " (- (now) since) " ms"))
-                  ". Only one evaluation runs at a time; try again when it finishes."
-                  " An evaluation that timed out in a blocking Java call can hold the lock until that call returns.")}
+       :text (str "Not started: waited " (- (now) asked) " ms for this environment's eval lock"
+                  (when-let [{h :label since :since job :job} @holder]
+                    (str ", which " h (some->> job deref :id (str " (job "))
+                         (when job ")") " has held for " (- (now) since) " ms"))
+                  ". One evaluation runs at a time in each environment; other environments"
+                  " and isolated_eval are not blocked. Wait for it (eval_status), stop it"
+                  " (eval_cancel), or use another env. An evaluation that timed out in a"
+                  " blocking Java call can hold the lock until that call returns.")}
 
       (some-> *job* deref :cancel-at)
-      (do (.release ^java.util.concurrent.Semaphore eval-permit)
+      (do (.release ^java.util.concurrent.Semaphore permit)
           {:error? true :text "Cancelled before it started."})
 
       :else
       (let [acquired (now)
-            _ (reset! eval-holder {:label label :since acquired :job *job*})
+            _ (reset! holder {:label label :since acquired :job *job*})
             phases (atom {:wait (- acquired asked)})
             run-start (promise)
-            _ (reset! eval-deadline Long/MAX_VALUE)
+            _ (reset! deadline Long/MAX_VALUE)
             ;; SCI calls this on every fn and loop entry, so even a busy loop stops
-            run-ctx (cond-> (assoc ctx :interrupt-fn check-deadline)
+            run-ctx (cond-> (assoc ctx :interrupt-fn #(check-deadline deadline))
                       ;; built-in vars are read-only when restricted
                       (not keep?) (assoc :unrestricted false))
             saved (atom nil)
@@ -691,14 +705,15 @@
             form-at (fn []
                       (when-let [row @at-row]
                         (str "line " row ": " (str/trim (nth (str/split-lines code) (dec row) "")))))
-            _ (when *job* (swap! *job* assoc :out-w out-w :err-w err-w :form-at form-at :run-start run-start))
+            _ (when *job* (swap! *job* assoc :out-w out-w :err-w err-w :form-at form-at
+                                 :run-start run-start :deadline deadline))
             fut (future
                   (try
                     (reset! saved (when-not keep? (save-state ctx)))
                     (let [mutators (when-not keep? (mutators-in ctx ns-sym code))
                           t (now)]
                       (swap! phases assoc :prep (- t acquired))
-                      (reset! eval-deadline (+ t timeout))
+                      (reset! deadline (+ t timeout))
                       (deliver run-start t)
                       (assoc
                        (with-captured-output*
@@ -714,12 +729,12 @@
                         out-w err-w)
                        :mutators mutators))
                     (finally
-                      (reset! eval-deadline Long/MAX_VALUE)
+                      (reset! deadline Long/MAX_VALUE)
                       (when (realized? run-start)
                         (swap! phases assoc :run (- (now) @run-start)))
                       (some-> @saved restore-state!)
-                      (reset! eval-holder nil)
-                      (.release ^java.util.concurrent.Semaphore eval-permit))))
+                      (reset! holder nil)
+                      (.release ^java.util.concurrent.Semaphore permit))))
             ;; preparing gets its own allowance, running gets timeout plus a second to wind down
             last-report (atom (now))
             res (loop []
@@ -792,6 +807,67 @@
   [env-name entry]
   (swap! envs update-in [env-name :log] (fnil conj []) entry))
 
+;;;; what outlives this server process: env logs and job results on disk
+
+(defonce ^:private started-at (java.time.LocalDateTime/now))
+
+(defn- sessions-root []
+  (io/file (System/getProperty "java.io.tmpdir") "bb-mcp"))
+
+(defonce ^:private session-dir
+  (delay
+    (let [d (io/file (sessions-root)
+                     (str (.format started-at (java.time.format.DateTimeFormatter/ofPattern "yyyyMMdd-HHmmss"))
+                          "-" (subs (str (java.util.UUID/randomUUID)) 0 8)))]
+      (.mkdirs d)
+      ;; keep the 20 most recent sessions
+      (doseq [old (drop 20 (sort-by #(.getName ^java.io.File %) #(compare %2 %1)
+                                    (filter #(.isDirectory ^java.io.File %) (.listFiles (sessions-root)))))]
+        (doseq [f (reverse (file-seq old))] (.delete ^java.io.File f)))
+      d)))
+
+(defn- safe-name [s] (str/replace (str s) #"[^A-Za-z0-9_.-]" "_"))
+
+(defn- session-file
+  "A file in this server's session directory, its folder created."
+  [& parts]
+  (let [f (apply io/file @session-dir parts)]
+    (.mkdirs (.getParentFile f))
+    f))
+
+(declare script-text)
+
+(defn- save-env!
+  "Writes env-name's successful eval_persist calls to the session
+  directory, so a restarted server can env_load them."
+  [env-name]
+  (try
+    (let [entries (filter :end-ns (get-in @envs [env-name :log]))]
+      (when (seq entries)
+        (spit (session-file "envs" (str (safe-name env-name) ".clj"))
+              (script-text env-name entries
+                           (str "Saved after each eval_persist; env_load {path, env: "
+                                (pr-str env-name) "} restores it.")))))
+    (catch Exception _ nil)))
+
+(defn- server-note
+  "Where this server keeps env logs, and saved envs of earlier servers."
+  []
+  (let [earlier (->> (.listFiles (sessions-root))
+                     (filter #(and (.isDirectory ^java.io.File %) (not= % @session-dir)))
+                     (sort-by #(.getName ^java.io.File %) #(compare %2 %1))
+                     (keep (fn [d] (let [fs (sort (keep #(let [n (.getName ^java.io.File %)]
+                                                            (when (str/ends-with? n ".clj") n))
+                                                         (.listFiles (io/file d "envs"))))]
+                                     (when (seq fs) (str (.getPath (io/file d "envs")) ": " (str/join ", " fs))))))
+                     (take 3))]
+    (str "This server started " (.format started-at (java.time.format.DateTimeFormatter/ofPattern "yyyy-MM-dd HH:mm:ss"))
+         ". Environments and jobs live only as long as it; each environment's eval_persist log is saved under "
+         (.getPath (io/file @session-dir "envs")) "."
+         (when (seq earlier)
+           (str "\nSaved by earlier servers (env_load {path, env} restores one):\n"
+                (str/join "\n" earlier))))))
+
 ;;;; one-time tips appended to results
 
 (defonce hints? (atom true))
@@ -842,12 +918,14 @@
                        :timeout (or timeout_ms 30000)
                        :keep? keep?
                        :label (str "env " env-name (when-not keep? ", changes discarded"))
+                       :lock (env-lock env-name)
                        :on-ns (when (and keep? (nil? ns))
                                 #(swap! envs assoc-in [env-name :ns] %))})]
     (when (and keep? (:ran? res))
       (log-eval! env-name {:code code :ns start-ns
                            :end-ns (when-not (:error? res) (:ns res))
-                           :file file}))
+                           :file file})
+      (when-not (:error? res) (save-env! env-name)))
     (cond-> res
       (and keep? (:ran? res) (not (:error? res)) (not file))
       (add-text (persist-tip env-name code)))))
@@ -873,10 +951,14 @@
               ;; the tool call returns now, so its progress token is done
               progress/*report* nil]
       (future
-        (let [r (try (f) (catch Throwable e {:error? true :text (str "Error: " (ex-message e))}))]
-          (swap! job assoc :result r :finished (now)))))
+        (let [r (try (f) (catch Throwable e {:error? true :text (str "Error: " (ex-message e))}))
+              log (session-file "jobs" (str id ".log"))]
+          (swap! job assoc :result r :finished (now))
+          (try (spit log (str "Job " id " (" label ")\n" (if (map? r) (:text r) r) "\n"))
+               (catch Exception _ nil)))))
     (str "Started job " id " (" label "). eval_status with id " (pr-str id)
-         " shows its output so far; eval_cancel stops it.")))
+         " shows its output so far; eval_cancel stops it. Its result is also written to "
+         (.getPath (io/file @session-dir "jobs" (str id ".log"))) ".")))
 
 (defn background
   "Runs (f args) now, or as a background job when args has :background."
@@ -912,7 +994,8 @@
       (str/join "\n" (for [[id j] js :let [{:keys [label started finished] :as v} @j]]
                        (str id ": " label ", " (job-state v) ", "
                             (- (or finished (now)) started) " ms")))
-      "No background jobs. Pass background true to eval, eval_persist, isolated_eval or run_script.")
+      (str "No background jobs. Pass background true to eval, eval_persist, isolated_eval or run_script.\n"
+           (server-note)))
     (if-let [job (@jobs (str id))]
       (let [wait-until (+ (now) (min (or wait_ms 0) 60000))]
         ;; long-poll: return early when the job finishes
@@ -941,19 +1024,21 @@
       (do (swap! job assoc :cancel-at (now))
           (if-let [cancel! (:cancel! @job)]
             (cancel!)
-            (when (identical? job (:job @eval-holder))
-              (reset! eval-deadline 0)))
+            (some-> (:deadline @job) (reset! 0)))
           ;; give it a moment to stop and report
           (tool-eval-status {:id id :wait_ms 3000})))
     {:error? true :text (str "No job " id ".")}))
 
 (defn tool-list-envs [_]
   (let [es @envs]
-    (if (seq es)
-      (str/join "\n" (for [[n {:keys [ns log]}] (sort-by key es)]
-                       (str n " (ns " ns ", " (count (filter :end-ns log))
-                            " logged evals)")))
-      "No environments yet. eval and eval_persist create \"default\" on first use.")))
+    (str (if (seq es)
+           (str/join "\n" (for [[n {:keys [ns log]}] (sort-by key es)
+                                :let [h @(:holder (env-lock n))]]
+                            (str n " (ns " ns ", " (count (filter :end-ns log)) " logged evals"
+                                 (when h (str ", busy: " (:label h) " for " (- (now) (:since h)) " ms"))
+                                 ")")))
+           "No environments yet. eval and eval_persist create \"default\" on first use.")
+         "\n" (server-note))))
 
 ;;;; fiddle log: what eval_persist did, replayable as a script
 
@@ -1288,6 +1373,76 @@
           (or (env-source "default" symbol) res)
           res))))
 
+;;;; export manifest: what a script defines and what it runs when loaded
+
+(def ^:private effect-names
+  '#{slurp spit println prn print printf pr pprint shell sh exec process
+     future pmap load-file add-deps sleep tap>})
+
+(def ^:private effect-nss
+  #{"fs" "babashka.fs" "http" "babashka.http-client" "client" "curl" "babashka.curl"
+    "p" "proc" "process" "babashka.process" "io" "clojure.java.io" "shell"
+    "clojure.java.shell" "jdbc" "sql" "sqlite" "babashka.sqlite" "Thread" "System"})
+
+(defn- effects
+  "Calls in node that may have side effects (a name heuristic)."
+  [n]
+  (sort (map str (filter (fn [sym]
+                           (let [nm (name sym)]
+                             (or (str/ends-with? nm "!")
+                                 (effect-names (symbol nm))
+                                 (effect-nss (namespace sym)))))
+                         (form-symbols* n)))))
+
+(def ^:private fn-heads '#{fn fn* partial comp memoize constantly complement juxt})
+
+(defn- snippet [n]
+  (let [l (str/trim (first (str/split-lines (node/string n))))]
+    (if (> (count l) 80) (str (subs l 0 77) "...") l)))
+
+(defn- manifest
+  "What the script built from entries defines, sets up and runs when
+  loaded, with calls that may have side effects flagged. selected holds
+  the names asked for with vars or main, or is nil for a whole-log export."
+  [entries selected]
+  (let [forms (remove #(node/whitespace-or-comment? (:node %)) (log-forms entries))
+        kinds (for [{:keys [node key]} forms
+                    :let [[head nm init] (form-parts node)
+                          hn (some-> (sym-of head) name)
+                          names (when (= :var (first key)) (defined-names node))
+                          init-head (some-> init form-parts first sym-of name symbol)]]
+                (cond
+                  (str/starts-with? (node/string node) "(when (= *file*") [:entry]
+                  (loading-heads hn) [:setup node]
+                  (and names (#{"def" "defonce"} hn) init-head (not (fn-heads init-head)))
+                  [:def (first names) node]
+                  names [:def (first names)]
+                  (or (extending-heads hn) (str/starts-with? (str hn) "def")) [:other]
+                  :else [:run node]))
+        defs (keep (fn [[k nm]] (when (= :def k) nm)) kinds)
+        sel (set (map #(symbol (name (symbol %))) selected))
+        runs (for [[k a b] kinds
+                   :let [n (case k :run a :def b nil)]
+                   :when n]
+               (str "  " (snippet n)
+                    (when-let [es (seq (effects n))]
+                      (str "  [may have side effects: " (str/join ", " es) "]"))))
+        setup (for [[k n] kinds :when (= :setup k)] (snippet n))]
+    (str "--- manifest ---\n"
+         (if selected
+           (str "selected: " (str/join ", " (filter sel defs))
+                "\ndependencies pulled in: "
+                (or (not-empty (str/join ", " (remove sel defs))) "none"))
+           (str "definitions: " (or (not-empty (str/join ", " defs)) "none")))
+         (when (seq setup) (str "\nsetup: " (str/join "; " setup)))
+         "\nruns when loaded"
+         (if (seq runs)
+           (str " (besides definitions):\n" (str/join "\n" runs))
+           ": definitions only")
+         (when (some #(= [:entry] %) kinds)
+           "\nentry: when bb runs the file, calls main with the command-line arguments")
+         "\n")))
+
 (defn tool-export-script [{:keys [env path last_def_only overwrite vars main]}]
   (let [env-name (or env "default")
         vars (cond-> (vec vars) (and main (not (some #{main} vars))) (conj main))
@@ -1324,9 +1479,10 @@
                        (str " " dropped " earlier definitions superseded later were left out.")))])
 
           :else [entries (str (count entries) " evaluations, replayed in order.")])
-        text (script-text env-name entries summary)]
+        text (script-text env-name entries summary)
+        manifest (manifest entries (not-empty vars))]
     (if-not path
-      (str text "\n;; --- preview only, nothing written. Pass path to write it; a relative"
+      (str manifest "--- script ---\n" text "\n;; --- preview only, nothing written. Pass path to write it; a relative"
            " path resolves against " (System/getProperty "user.dir") " ---")
       (let [f (io/file path)]
         (if (and (.exists f) (not overwrite))
@@ -1338,7 +1494,8 @@
                    " (working directory " (System/getProperty "user.dir") "). " summary
                    " Run it with: bb " (.getPath f)
                    "\nThe environment is unchanged. Remember that eval discards REPL state but"
-                   " not side effects such as files it wrote."
+                   " not side effects such as files it wrote.\n"
+                   manifest
                    (tip! env-name :run-script
                          (str "run_script {path: " (pr-str (.getAbsolutePath f))
                               "} runs it in a fresh bb process to check it.")))))))))
@@ -1479,7 +1636,7 @@
                   :properties {:env {:type "string" :description "Default \"default\""}}}
     :fn tool-env-history}
    {:name "export_script"
-    :description "Export a runnable script, or preview selected vars, from a named environment. With vars or main, only the code they need, else every successful eval_persist in order. Returns the text, or writes path. Side effects are kept, so review it."
+    :description "Export a runnable script, or preview selected vars, from a named environment. With vars or main, only the code they need, else every successful eval_persist in order. Returns a manifest (selected vars, dependencies, code that runs at load) and the text, or writes path."
     :inputSchema {:type "object"
                   :properties {:env {:type "string" :description "Default \"default\""}
                                :path {:type "string" :description "File to write, relative to the server's working directory"}

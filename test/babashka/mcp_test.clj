@@ -122,7 +122,8 @@
         (is (not (str/includes? t "discarded")))))
     (testing "export_script returns a script with in-ns where the namespace changed"
       (let [t (text (rs 11))]
-        (is (str/starts-with? t "#!/usr/bin/env bb"))
+        (is (str/starts-with? t "--- manifest ---"))
+        (is (str/includes? t "--- script ---\n#!/usr/bin/env bb"))
         (is (str/includes? t "(defn greet [n] (str \"hi \" n))"))
         (is (not (str/includes? t "(/ 1 0)")))
         (is (str/includes? t "(in-ns 'user)\n(def y 2)"))
