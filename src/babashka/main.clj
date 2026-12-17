@@ -230,7 +230,8 @@ MCP:
                        bb's docs, namespaces and classes and evaluate code. Speaks stdio,
                        or Streamable HTTP at addr/mcp (default localhost:1668) with --http.
                        Its repl_* tools attach to nREPL or prepl servers on localhost,
-                       or on any host with --allow-remote-repl.
+                       or on any host with --allow-remote-repl. --tools a,b and
+                       --disable-tools c,d choose the tools it offers.
 
 Tasks:
 

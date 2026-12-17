@@ -47,16 +47,27 @@
 
 (def all-tools (into tools/tools repl/tools))
 
-(def ^:private tools-by-name (into {} (map (juxt :name identity)) all-tools))
+(def ^:private tool-names (mapv :name all-tools))
+
+(defonce ^{:private true
+           :doc "Names of the tools this server offers, set by --tools and
+  --disable-tools; nil means all of them."}
+  enabled-tools
+  (atom nil))
+
+(defn- active-tools []
+  (if-let [enabled @enabled-tools]
+    (filterv #(enabled (:name %)) all-tools)
+    all-tools))
 
 (defn- tool-list []
-  (mapv #(dissoc % :fn) all-tools))
+  (mapv #(dissoc % :fn) (active-tools)))
 
 (defn- text-result [text error?]
   {:content [{:type "text" :text (str text)}] :isError (boolean error?)})
 
 (defn- call-tool [{:keys [name arguments]}]
-  (when-let [{f :fn schema :inputSchema} (tools-by-name name)]
+  (when-let [{f :fn schema :inputSchema} (some #(when (= name (:name %)) %) (active-tools))]
     (let [args (or arguments {})
           missing (remove #(contains? args (keyword %)) (:required schema))]
       (if (seq missing)
@@ -181,7 +192,8 @@
     @(promise)))
 
 (def ^:private usage
-  "Usage: bb mcp [--http [addr]] [--allow-remote-repl]
+  (str "Usage: bb mcp [--http [addr]] [--allow-remote-repl] [--tools names]
+              [--disable-tools names]
 
 Starts a Model Context Protocol server that exposes babashka's docs,
 namespaces, Java classes and an eval tool to AI agents.
@@ -193,7 +205,13 @@ namespaces, Java classes and an eval tool to AI agents.
   --allow-remote-repl
                  Let repl_connect attach to REPLs on hosts other than
                  localhost.
-  --help         Print this help.")
+  --tools a,b    Offer only these tools (comma-separated names).
+  --disable-tools c,d
+                 Offer every tool but these. Combined with --tools, the
+                 disabled ones are taken out of that list.
+  --help         Print this help.
+
+Tools: " (str/join ", " tool-names)))
 
 (declare -main)
 
@@ -204,16 +222,38 @@ namespaces, Java classes and an eval tool to AI agents.
   (swap! tools/config merge opts)
   (apply -main args))
 
+(defn- parse-tool-names
+  "The set of tool names in a comma-separated list. Exits with a message
+  when one is unknown."
+  [opt s]
+  (let [names (into #{} (comp (map str/trim) (remove str/blank?))
+                    (str/split (str s) #","))
+        unknown (remove (set tool-names) (sort names))]
+    (when (or (empty? names) (seq unknown))
+      (binding [*out* *err*]
+        (println (str (if (seq unknown)
+                        (str "Unknown tool(s) for " opt ": " (str/join ", " unknown))
+                        (str opt " needs a comma-separated list of tool names"))
+                      "\nTools: " (str/join ", " tool-names)))
+        (System/exit 1)))
+    names))
+
 (defn -main [& args]
   (loop [args args opts {}]
     (let [[opt addr] args]
       (case opt
-        nil (if (:http opts) (serve-http! (:http opts)) (serve-stdio!))
+        nil (do
+              (when (or (:tools opts) (:disable-tools opts))
+                (reset! enabled-tools
+                        (reduce disj (or (:tools opts) (set tool-names)) (:disable-tools opts))))
+              (if (:http opts) (serve-http! (:http opts)) (serve-stdio!)))
         "--http" (if (and addr (not (str/starts-with? addr "-")))
                    (recur (drop 2 args) (assoc opts :http addr))
                    (recur (rest args) (assoc opts :http "1668")))
         "--allow-remote-repl" (do (swap! repl/config assoc :allow-remote? true)
                                   (recur (rest args) opts))
+        ("--tools" "--disable-tools")
+        (recur (drop 2 args) (update opts (keyword (subs opt 2)) (fnil into #{}) (parse-tool-names opt addr)))
         ("--help" "-h") (println usage)
         (binding [*out* *err*]
           (println (str "Unknown option: " opt "\n\n" usage))

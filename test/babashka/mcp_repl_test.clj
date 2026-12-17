@@ -111,3 +111,15 @@
           (is (str/includes? (text (rs 17)) "Connected. f: nrepl"))
           (is (str/includes? (text (rs 18)) "2"))
           (is (error? (rs 19))))))))
+
+(deftest mcp-tool-selection-test
+  (let [list-tools (fn [& flags]
+                     (let [out (apply tu/bb (json/generate-string {:jsonrpc "2.0" :id 1 :method "tools/list"})
+                                      "mcp" flags)]
+                       (mapv :name (-> out str/trim (json/parse-string true) :result :tools))))]
+    (testing "--tools keeps only the named tools"
+      (is (= ["doc" "repl_list"] (list-tools "--tools" "repl_list,doc"))))
+    (testing "--disable-tools takes tools out"
+      (let [names (list-tools "--disable-tools" "eval,repl_eval")]
+        (is (some #{"doc"} names))
+        (is (not-any? #{"eval" "repl_eval"} names))))))
