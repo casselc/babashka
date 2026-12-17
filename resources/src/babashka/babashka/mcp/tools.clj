@@ -837,6 +837,17 @@
 (def ^:private extending-heads
   '#{"defmethod" "extend-protocol" "extend-type" "extend" "prefer-method"})
 
+(defn- log-definer
+  "Qualified var symbol -> the form (from log-forms) holding its last
+  definition."
+  [forms]
+  (reduce (fn [m f]
+            (if (= :var (first (:key f)))
+              (reduce #(assoc %1 (symbol (str (:ns f)) (str %2)) f) m
+                      (defined-names (:node f)))
+              m))
+          {} forms))
+
 (defn- select-forms
   "The forms needed to define the vars named in var-names, with their final
   drafts and transitive dependencies on vars defined in the log, and the
@@ -847,13 +858,7 @@
         code-forms (vec (keep-indexed (fn [p f] (when-not (node/whitespace-or-comment? (:node f))
                                                    (assoc f :pos p)))
                                       forms))
-        ;; qualified var -> the form holding its last definition
-        definer (reduce (fn [m f]
-                          (if (= :var (first (:key f)))
-                            (reduce #(assoc %1 (symbol (str (:ns f)) (str %2)) f) m
-                                    (defined-names (:node f)))
-                            m))
-                        {} code-forms)
+        definer (log-definer code-forms)
         deps-of (memoize
                  (fn [f]
                    (let [syms (vec (form-symbols* (:node f)))]
@@ -918,6 +923,34 @@
     [(for [f (distinct out)]
        {:code (or (:declare f) (node/string (:node f))) :ns (:ns f) :end-ns (:end-ns f)})
      missing]))
+
+(defn- env-source
+  "The latest logged definition of symbol in environment env-name, as text,
+  or nil."
+  [env-name symbol]
+  (when-let [{:keys [ctx ns log]} (get @envs env-name)]
+    (let [entries (filter :end-ns log)
+          sym (clojure.core/symbol symbol)
+          q (or (first (resolve-in-env ctx ns [sym])) (when (namespace sym) sym))
+          f (get (log-definer (log-forms entries)) q)]
+      (when f
+        (str ";; latest definition of " q " in env " env-name
+             ", from eval_persist call " (inc (:entry f)) " of env_history\n"
+             (node/string (:node f)))))))
+
+(defn tool-source-in-env
+  "source, looking in an environment's fiddle log first when env is given,
+  and in the default environment's when the var is not built in."
+  [{:keys [symbol env] :as args}]
+  (or (when env
+        (or (env-source env symbol)
+            (throw (ex-info (str "No logged definition of " symbol " in env " env "."
+                                 " Only eval_persist calls are logged.") {}))))
+      (let [res (tool-source args)]
+        (if (and (string? res)
+                 (re-find #"^(Could not resolve|.* was defined with eval)" res))
+          (or (env-source "default" symbol) res)
+          res))))
 
 (defn tool-eject [{:keys [env path last_def_only overwrite vars main]}]
   (let [env-name (or env "default")
@@ -1025,12 +1058,13 @@
                   :required ["symbol"]}
     :fn tool-doc}
    {:name "source"
-    :description "Source code of a var (clojure.repl/source-fn). Works offline for code loaded from files and for bundled sources. For built-in vars bb downloads the matching library jars from Maven, which needs network access; otherwise the definition's file and line are returned."
+    :description "Source code of a var (clojure.repl/source-fn). With env, the latest definition of a var you made with eval_persist in that environment (its current draft); without env, vars that bb does not have are looked up in the default environment. Works offline for code loaded from files and for bundled sources. For built-in vars bb downloads the matching library jars from Maven, which needs network access; otherwise the definition's file and line are returned."
     :inputSchema {:type "object"
-                  :properties {:symbol {:type "string" :description "Qualified symbol, e.g. babashka.fs/glob"}
+                  :properties {:symbol {:type "string" :description "e.g. babashka.fs/glob, or my-fn with env"}
+                               :env {:type "string" :description "Environment whose eval_persist log to read the definition from"}
                                :timeout_ms {:type "integer" :description "Default 60000"}}
                   :required ["symbol"]}
-    :fn tool-source}
+    :fn tool-source-in-env}
    {:name "list_namespaces"
     :description "All loaded namespaces with the first line of their docstring, optionally filtered by a regex."
     :inputSchema {:type "object"
@@ -1066,7 +1100,7 @@
                   :required ["code"]}
     :fn tool-eval}
    {:name "eval_persist"
-    :description "Evaluate Clojure code with babashka and keep its changes in a named environment, REPL style: defs, requires, aliases and the current namespace (after in-ns or ns) are there for the next eval or eval_persist with the same env. Environments are isolated from each other and are created on first use from babashka's state when the server started. The lookup tools (doc, apropos, source...) do not see environment definitions; evaluate (clojure.repl/doc my-fn) instead. Returns the value plus captured stdout and stderr. Recipe for a script: keep one env, redefine functions in place with eval_persist, test them with eval (test code stays out of the log), preview eject with vars or main, then eject with path."
+    :description "Evaluate Clojure code with babashka and keep its changes in a named environment, REPL style: defs, requires, aliases and the current namespace (after in-ns or ns) are there for the next eval or eval_persist with the same env. Environments are isolated from each other and are created on first use from babashka's state when the server started. The lookup tools other than source (doc, apropos...) do not see environment definitions; evaluate (clojure.repl/doc my-fn) instead. Returns the value plus captured stdout and stderr. Workflow for a script, all in one env: eval_persist (defn fetch ...) and (defn main ...); to change one, read its current draft with source {symbol: \"fetch\", env}, then eval_persist the new defn; check it with eval {code: \"(fetch 3)\"} so checks stay out of the export; preview with eject {vars: [\"fetch\"]}; write with eject {main: \"main\", path: \"report.clj\"}; run it with bb report.clj. After editing the file on disk, env_load {path, env, replace: true} makes it the environment again."
     :inputSchema {:type "object"
                   :properties {:code {:type "string" :description "One or more Clojure forms; the value of the last is returned"}
                                :env {:type "string" :description "Environment name (default \"default\")"}

@@ -164,7 +164,10 @@
                 (call 11 "eval_persist" {:env "sel" :code "(defn main [& args] (println (report args)))"})
                 (call 12 "eject" {:env "sel" :main "main"})
                 (call 13 "eject" {:env "sel" :main "main" :path main-script})
-                (call 14 "env_load" {:env "sel2" :path main-script}))]
+                (call 14 "env_load" {:env "sel2" :path main-script})
+                (call 15 "source" {:symbol "title" :env "sel"})
+                (call 16 "source" {:symbol "app.core/title" :env "sel"})
+                (call 17 "source" {:symbol "nope" :env "sel"}))]
     (testing "only the selected vars, their final drafts and their dependencies"
       (is (not (-> (rs 9) :result :isError)) (text (rs 9)))
       (let [s (slurp script)]
@@ -191,4 +194,9 @@
       (is (str/includes? (text (rs 13)) "working directory"))
       (is (str/includes? (test-utils/bb nil main-script "Ab" "C")
                          "[[## ab true] [## c false]]"))
-      (is (not (str/includes? (text (rs 14)) "## ab"))))))
+      (is (not (str/includes? (text (rs 14)) "## ab"))))
+    (testing "source with env returns the latest logged draft"
+      (is (str/includes? (text (rs 15)) "(defn title [s] (str \"## \" (u/slug s)))"))
+      (is (not (str/includes? (text (rs 15)) "\"# \"")))
+      (is (str/includes? (text (rs 16)) "u/slug"))
+      (is (true? (-> (rs 17) :result :isError))))))
