@@ -2,7 +2,11 @@
   "A Model Context Protocol server for babashka, started by `bb mcp`. It
   speaks JSON-RPC over stdio (the default) or over Streamable HTTP
   (`bb mcp --http [addr]`), and serves the tools in babashka.mcp.tools."
-  (:require [babashka.mcp.tools :as tools]
+  (:require [babashka.mcp.progress :as progress]
+            [babashka.mcp.repair :as repair]
+            [babashka.mcp.repl :as repl]
+            [babashka.mcp.script :as script]
+            [babashka.mcp.tools :as tools]
             [cheshire.core :as json]
             [clojure.string :as str])
   (:import [java.io BufferedReader]))
@@ -17,47 +21,71 @@
   (or (System/getProperty "babashka.version") "unknown"))
 
 (def instructions
-  (str "Tools to discover and use what this babashka (bb) binary offers. bb is a"
-       " fast-starting native Clojure interpreter for scripting, and it has changed"
-       " since your training data, so check here before relying on memory."
-       " search is the catch-all; apropos, find_doc, doc, list_namespaces and"
-       " ns_publics read the docstrings in the binary; list_classes and doc cover"
-       " Java classes (interop works only on classes bb includes); about gives the"
-       " version and built-in library versions. eval tries code and discards its"
-       " changes, eval_persist keeps them in a named environment, isolated_eval"
-       " starts fresh. Each environment logs its eval_persist calls: env_history"
-       " shows the log, eject turns it into a runnable script for a human, and"
-       " env_load starts an environment from a file.\n\n"
-       "Facts: Built in, no dependency needed: JSON (cheshire.core), XML"
-       " (clojure.data.xml), YAML (clj-yaml.core, YAML 1.1), CSV (clojure.data.csv),"
-       " HTML parsing (Jsoup, org.jsoup.Jsoup), HTML generation (hiccup2.core),"
-       " templates (selmer.parser), CLI args (babashka.cli), files (babashka.fs),"
-       " processes (babashka.process), HTTP client (babashka.http-client), HTTP"
-       " server (org.httpkit.server), C libraries (babashka.ffi), core.async,"
-       " tools.build, tools.deps, clojure.test, test.check, spec, timbre,"
-       " rewrite-clj. Do not add a built-in library to :deps. Put a script's"
-       " dependencies in a bb.edn next to it, or call babashka.deps/add-deps."
-       " Databases need libraries such as babashka.sqlite in :deps; JDBC drivers"
-       " and clj-http do not work. Exit with a code by throwing"
-       " (ex-info msg {:babashka/exit n}), not System/exit. In .cljc files bb takes"
-       " the first of the :bb and :clj branches. bb interprets code, so prefer"
-       " built-ins that do more per call (frequencies, str/join) over per-element"
-       " loops. More: https://github.com/babashka/skills"))
+  (str "babashka (bb) is a fast-starting native Clojure interpreter that changes"
+       " faster than your training data, so check here before relying on memory."
+       " Start with search; eval to try code. Evals fix unbalanced delimiters"
+       " from the indentation and show what they ran.\n\n"
+       "Building a script: use a clean environment, as exports include stale"
+       " experiments. env_load {env: \"hn\", path: \"report.clj\"} to start"
+       " from a file; eval_persist {env: \"hn\"} the defns, e.g. (defn main [& args]"
+       " ...), redefining only what changes; test"
+       " with eval {env: \"hn\"}; preview export_script {env: \"hn\", main:"
+       " \"main\"} (its manifest shows what runs at load); add path to write;"
+       " check with run_script. Environments run in parallel, one eval each, and"
+       " end with the server; list_envs shows their saved logs.\n\n"
+       "Built in, never add to :deps: JSON cheshire.core, XML clojure.data.xml,"
+       " YAML clj-yaml.core (YAML 1.1), CSV clojure.data.csv, HTML parsing"
+       " org.jsoup.Jsoup, HTML generation hiccup2.core, templates selmer.parser,"
+       " CLI babashka.cli, files babashka.fs, processes babashka.process, HTTP"
+       " babashka.http-client and org.httpkit.server, C libraries babashka.ffi,"
+       " core.async, tools.build, tools.deps, clojure.test, test.check, spec,"
+       " timbre, rewrite-clj. Other dependencies go in bb.edn :deps or"
+       " babashka.deps/add-deps. JDBC and clj-http don't work; for databases use"
+       " babashka.sqlite and similar. Exit with (throw (ex-info msg"
+       " {:babashka/exit n})), not System/exit. In .cljc, bb takes the first of"
+       " :bb and :clj. bb interprets code, so prefer built-ins that do more per"
+       " call over per-element loops. More: https://github.com/babashka/skills"))
+
+(def all-tools (-> tools/tools (into script/tools) (into repl/tools)))
+
+(def ^:private tool-names (mapv :name all-tools))
+
+(defonce ^{:private true
+           :doc "Names of the tools this server offers, set by --tools and
+  --disable-tools; nil means all of them."}
+  enabled-tools
+  (atom nil))
+
+(defn- active-tools []
+  (if-let [enabled @enabled-tools]
+    (filterv #(enabled (:name %)) all-tools)
+    all-tools))
 
 (defn- tool-list []
-  (mapv #(dissoc % :fn) tools/tools))
+  (mapv #(dissoc % :fn) (active-tools)))
 
 (defn- text-result [text error?]
   {:content [{:type "text" :text (str text)}] :isError (boolean error?)})
 
-(defn- call-tool [{:keys [name arguments]}]
-  (when-let [{f :fn schema :inputSchema} (tools/tools-by-name name)]
+;; sends a JSON-RPC notification to the client while a request is being
+;; handled; set by serve-stdio! (Streamable HTTP answers with one JSON body)
+(defonce ^:private notify (atom nil))
+
+(defn- progress-fn [token]
+  (when-let [send! (and (some? token) @notify)]
+    (fn [p message]
+      (send! {:jsonrpc "2.0" :method "notifications/progress"
+              :params {:progressToken token :progress p :message message}}))))
+
+(defn- call-tool [{:keys [name arguments] :as params}]
+  (when-let [{f :fn schema :inputSchema} (some #(when (= name (:name %)) %) (active-tools))]
     (let [args (or arguments {})
           missing (remove #(contains? args (keyword %)) (:required schema))]
       (if (seq missing)
         (text-result (str "Missing required argument(s): " (str/join ", " missing)) true)
         ;; output a tool prints is captured, never sent to the client
-        (let [{:keys [value error]} (tools/with-captured-output* #(f args))]
+        (let [{:keys [value error]} (binding [progress/*report* (progress-fn (get-in params [:_meta :progressToken]))]
+                                      (tools/with-captured-output* #(f args)))]
           (cond
             error (text-result (str "Error: " (.getName (class error)) ": " (ex-message error)) true)
             (map? value) (text-result (:text value) (:error? value))
@@ -99,6 +127,35 @@
       (catch Throwable e
         (error id -32603 (str "Internal error: " (ex-message e)))))))
 
+(defn- register-call!
+  "Registers a tools/call request in tools/calls, so list_envs shows it and
+  the client can cancel it, before it runs."
+  [{:keys [id params]}]
+  (let [what (tools/call-label (:name params) (:arguments params))]
+    (swap! tools/calls assoc id {:what what :started (System/currentTimeMillis) :job (atom {})})
+    (tools/log! "request " id ": " what " started")))
+
+(defn- tracked-call
+  "Handles a registered tools/call request, logging how it ended."
+  [{:keys [id] :as msg}]
+  (let [{:keys [what started job]} (get @tools/calls id)]
+    (try
+      (let [resp (binding [tools/*job* job] (handle msg))]
+        (tools/log! "request " id ": " what " finished in "
+                    (- (System/currentTimeMillis) started) " ms"
+                    (cond (:error resp) " (protocol error)"
+                          (get-in resp [:result :isError]) " (error result)"))
+        resp)
+      (finally (swap! tools/calls dissoc id)))))
+
+(defn- cancel-request!
+  "Handles notifications/cancelled: stops the request if it still runs."
+  [{:keys [requestId reason]}]
+  (when-let [{:keys [what job]} (get @tools/calls requestId)]
+    (tools/log! "request " requestId ": " what " cancelled by the client"
+                (when reason (str " (" reason ")")))
+    (tools/cancel! job)))
+
 (defn handle-json
   "The JSON response to a JSON-RPC message or batch, or nil when nothing
   needs an answer."
@@ -107,6 +164,9 @@
     (cond
       (= ::parse-error parsed) (json/generate-string (error nil -32700 "Parse error"))
       (sequential? parsed) (some-> (seq (keep handle parsed)) vec json/generate-string)
+      (and (map? parsed) (= "tools/call" (:method parsed)) (contains? parsed :id))
+      (do (register-call! parsed)
+          (json/generate-string (tracked-call parsed)))
       (map? parsed) (some-> (handle parsed) json/generate-string)
       :else (json/generate-string (error nil -32600 "Invalid Request")))))
 
@@ -118,17 +178,61 @@
   to the process's stdout directly cannot corrupt the protocol stream."
   []
   (let [out *out*
-        real-out System/out]
+        real-out System/out
+        lock (Object.)
+        write! (fn [s] (locking lock
+                         (binding [*out* out]
+                           (println s)
+                           (flush))))]
     (System/setOut System/err)
+    (reset! notify (fn [msg] (write! (json/generate-string msg))))
+    ;; a watchdog: calls running long are logged every minute
+    (future
+      (loop []
+        (Thread/sleep 60000)
+        (doseq [[id {:keys [what started job]}] @tools/calls
+                :let [ms (- (System/currentTimeMillis) started)]
+                :when (> ms 60000)]
+          (tools/log! "request " id ": " what " still running after " ms " ms"
+                      (some->> (some-> job deref :form-at (#(%))) (str ", in the form at "))))
+        (recur)))
     (try
       (binding [*out* *err*]
+        ;; Each tools/call runs on its own thread, so a long evaluation never
+        ;; holds up list_envs, eval_status, eval_cancel or a cancel
+        ;; notification behind it.
         (doseq [line (line-seq (BufferedReader. *in*))
                 :when (not (str/blank? line))]
-          (when-let [resp (handle-json line)]
-            (binding [*out* out]
-              (println resp)
-              (flush)))))
+          (let [msg (try (json/parse-string line true) (catch Exception _ nil))]
+            (cond
+              (and (map? msg) (= "tools/call" (:method msg)) (contains? msg :id))
+              (let [started (promise)]
+                (register-call! msg)
+                (future
+                  (binding [progress/*started* started]
+                    (write! (json/generate-string
+                             (try (tracked-call msg)
+                                  (catch Throwable e
+                                    (error (:id msg) -32603 (str "Internal error: " (ex-message e)))))))
+                    (deliver started true)))
+                ;; keep requests in order: go on once this one finished or can no
+                ;; longer be overtaken (it holds its env's lock, say), or after 5 s
+                (when (= ::waiting (deref started 5000 ::waiting))
+                  (tools/log! "request " (:id msg) " is still running after 5 s;"
+                              " reading the next request")))
+
+              (and (map? msg) (= "notifications/cancelled" (:method msg)))
+              (cancel-request! (:params msg))
+
+              :else
+              (when-let [resp (handle-json line)]
+                (write! resp))))))
+      ;; input ended: let calls still running answer, up to a minute
+      (let [until (+ (System/currentTimeMillis) 60000)]
+        (while (and (seq @tools/calls) (< (System/currentTimeMillis) until))
+          (Thread/sleep 50)))
       (finally
+        (reset! notify nil)
         (System/setOut real-out)))))
 
 ;;;; Streamable HTTP
@@ -176,7 +280,8 @@
     @(promise)))
 
 (def ^:private usage
-  "Usage: bb mcp [--http [addr]]
+  (str "Usage: bb mcp [--http [addr]] [--allow-remote-repl] [--no-repair]
+              [--no-hints] [--tools names] [--disable-tools names]
 
 Starts a Model Context Protocol server that exposes babashka's docs,
 namespaces, Java classes and an eval tool to AI agents.
@@ -185,7 +290,22 @@ namespaces, Java classes and an eval tool to AI agents.
   --http [addr]  Speak MCP over Streamable HTTP at http://addr/mcp.
                  addr defaults to localhost:1668. The eval tool runs any
                  code it is sent, so only bind beyond localhost on purpose.
-  --help         Print this help.")
+  --allow-remote-repl
+                 Let repl_connect attach to REPLs on hosts other than
+                 localhost.
+  --no-repair    Report code with unbalanced delimiters as a read error
+                 instead of repairing it from its indentation.
+  --no-hints     Leave out the one-time tips some results end with.
+  --tools a,b    Offer only these tools (comma-separated names).
+  --disable-tools c,d
+                 Offer every tool but these. Combined with --tools, the
+                 disabled ones are taken out of that list.
+  --help         Print this help.
+
+Each tool call is logged to stderr and to server.log under
+<tmp>/bb-mcp/<session>/; list_envs shows that path and the calls running.
+
+Tools: " (str/join ", " tool-names)))
 
 (declare -main)
 
@@ -194,14 +314,52 @@ namespaces, Java classes and an eval tool to AI agents.
   environments fork from, and :about, a thunk describing this bb."
   [opts args]
   (swap! tools/config merge opts)
+  (swap! script/config assoc :bb-path (:bb-path opts))
   (apply -main args))
 
-(defn -main [& args]
-  (let [[opt addr] args]
-    (case opt
-      nil (serve-stdio!)
-      "--http" (serve-http! (or addr "1668"))
-      ("--help" "-h") (println usage)
+(defn- parse-tool-names
+  "The set of tool names in a comma-separated list. Exits with a message
+  when one is unknown."
+  [opt s]
+  (let [names (into #{} (comp (map str/trim) (remove str/blank?))
+                    (str/split (str s) #","))
+        unknown (remove (set tool-names) (sort names))]
+    (when (or (empty? names) (seq unknown))
       (binding [*out* *err*]
-        (println (str "Unknown option: " opt "\n\n" usage))
-        (System/exit 1)))))
+        (println (str (if (seq unknown)
+                        (str "Unknown tool(s) for " opt ": " (str/join ", " unknown))
+                        (str opt " needs a comma-separated list of tool names"))
+                      "\nTools: " (str/join ", " tool-names)))
+        (System/exit 1)))
+    names))
+
+(defn -main [& args]
+  (loop [args args opts {}]
+    (let [[opt addr] args]
+      (case opt
+        nil (do
+              (when (or (:tools opts) (:disable-tools opts))
+                (reset! enabled-tools
+                        (reduce disj (or (:tools opts) (set tool-names)) (:disable-tools opts))))
+              (.addShutdownHook (Runtime/getRuntime)
+                                (Thread. (fn []
+                                           (script/kill-all!)
+                                           (repl/close-all!)
+                                           (tools/shutdown!))))
+              (future (tools/maybe-prune!))
+              (if (:http opts) (serve-http! (:http opts)) (serve-stdio!)))
+        "--http" (if (and addr (not (str/starts-with? addr "-")))
+                   (recur (drop 2 args) (assoc opts :http addr))
+                   (recur (rest args) (assoc opts :http "1668")))
+        "--no-repair" (do (reset! repair/enabled? false)
+                          (recur (rest args) opts))
+        "--no-hints" (do (reset! tools/hints? false)
+                         (recur (rest args) opts))
+        "--allow-remote-repl" (do (swap! repl/config assoc :allow-remote? true)
+                                  (recur (rest args) opts))
+        ("--tools" "--disable-tools")
+        (recur (drop 2 args) (update opts (keyword (subs opt 2)) (fnil into #{}) (parse-tool-names opt addr)))
+        ("--help" "-h") (println usage)
+        (binding [*out* *err*]
+          (println (str "Unknown option: " opt "\n\n" usage))
+          (System/exit 1))))))

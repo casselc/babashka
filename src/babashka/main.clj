@@ -229,6 +229,9 @@ MCP:
   mcp [--http [addr]]  Start a Model Context Protocol server that lets AI agents search
                        bb's docs, namespaces and classes and evaluate code. Speaks stdio,
                        or Streamable HTTP at addr/mcp (default localhost:1668) with --http.
+                       Its repl_* tools attach to nREPL or prepl servers on localhost,
+                       or on any host with --allow-remote-repl. --tools a,b and
+                       --disable-tools c,d choose the tools it offers.
 
 Tasks:
 
@@ -382,12 +385,16 @@ Use bb run --help to show this help output.
 (defn start-socket-repl! [address ctx]
   (socket-repl/start-repl! address ctx))
 
+(declare native-image-executable-name)
+
 (defn start-mcp!
   "Runs the MCP server, bundled as source in babashka.mcp.server, until
   stdin closes (stdio) or forever (--http)."
   [ctx args]
   (sci/eval-form ctx '(require 'babashka.mcp.server))
   (let [opts {:ctx ctx
+              ;; run_script starts this same bb; nil on the JVM, which uses bb on the PATH
+              :bb-path (native-image-executable-name)
               :about (fn []
                        (str (with-out-str (print-describe))
                             "\n;; built-in libraries (bb print-deps)\n"
