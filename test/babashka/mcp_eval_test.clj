@@ -166,3 +166,29 @@
     (testing "eval_persist logs are saved to disk"
       (is saved-dir)
       (is (str/includes? (slurp (str saved-dir "/man.clj")) "(defn report [] (helper 1))")))))
+
+(deftest resource-bounds-test
+  (testing "idle environments past the limit are dropped, their logs kept on disk"
+    (let [rs (apply mcp (concat (for [i (range 33)]
+                                  (call i "eval_persist" {:env (str "e" i) :code "(def a 1)"}))
+                                [(call 100 "list_envs" {})]))
+          t (text (rs 100))]
+      (is (str/includes? t "Dropped after"))
+      (is (re-find #"e0: \S+e0\.clj" t))
+      (is (not (str/includes? t "e0 (ns")))
+      (is (str/includes? t "e32 (ns"))))
+  (testing "output past the buffer limit is not kept"
+    (let [rs (mcp (call 1 "eval" {:code "(dotimes [_ 1100] (println (apply str (repeat 999 \"x\"))))"}))]
+      (is (str/includes? (text (rs 1)) "were not kept"))))
+  (testing "an env log drops its oldest evals past its size limit"
+    (let [big (str "(def s \"" (apply str (repeat 600000 "y")) "\")")
+          rs (mcp (call 1 "eval_persist" {:env "big" :code big})
+                  (call 2 "eval_persist" {:env "big" :code big})
+                  (call 3 "env_history" {:env "big"}))]
+      (is (str/includes? (text (rs 3)) "1 oldest"))))
+  (testing "job results are removed when the server exits"
+    (let [rs (mcp (call 1 "eval" {:background true :code "1"})
+                  (call 2 "eval_status" {:id "1" :wait_ms 5000}))
+          log (second (re-find #"written to (\S+)\.$" (text (rs 1))))]
+      (is log)
+      (is (not (.exists (java.io.File. ^String log)))))))

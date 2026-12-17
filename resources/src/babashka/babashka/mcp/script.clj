@@ -17,17 +17,32 @@
     (str (subs s 0 max-output-chars) "\n... [truncated, " (- (count s) max-output-chars) " more chars]")
     s))
 
+(defonce ^{:private true
+           :doc "Processes run_script started that are still running, killed on shutdown."}
+  running
+  (atom #{}))
+
+(defn kill-all!
+  "Kills every process run_script started that is still running."
+  []
+  (doseq [proc @running]
+    (try (p/destroy-tree proc) (catch Exception _ nil))))
+
 (defn- pump
-  "Copies stream into writer w on another thread as it arrives."
-  [^java.io.InputStream stream ^java.io.Writer w]
+  "Copies stream into writer w on another thread as it arrives, keeping the
+  first progress/max-buffer-chars and counting the rest in dropped. It
+  reads to the end either way, so the process never blocks on a full pipe."
+  [^java.io.InputStream stream ^java.io.Writer w dropped]
   (future
     (with-open [r (io/reader stream)]
       (let [buf (char-array 4096)]
-        (loop []
+        (loop [kept 0]
           (let [n (.read r buf)]
             (when (pos? n)
-              (.write w buf 0 n)
-              (recur))))))))
+              (let [k (max 0 (min n (- progress/max-buffer-chars kept)))]
+                (when (pos? k) (.write w buf 0 (int k)))
+                (when (< k n) (swap! dropped + (- n k)))
+                (recur (+ kept k))))))))))
 
 (defn- run-script [{:keys [path args stdin timeout_ms]}]
   (let [timeout (long (or timeout_ms 60000))
@@ -36,7 +51,10 @@
         out-w (java.io.StringWriter.)
         err-w (java.io.StringWriter.)
         proc (p/process (into [bb (str path)] (map str) args) {:in (or stdin "")})
-        pumps [(pump (:out proc) out-w) (pump (:err proc) err-w)]
+        dropped (atom 0)
+        ;; finished ones are pruned here too, should a call have thrown
+        _ (swap! running #(conj (into #{} (filter p/alive?) %) proc))
+        pumps [(pump (:out proc) out-w dropped) (pump (:err proc) err-w dropped)]
         seen-out (atom 0)
         seen-err (atom 0)
         job tools/*job*]
@@ -63,6 +81,7 @@
                                  (str (when (seq o) (str "\n" o))
                                       (when (seq e) (str "\n[stderr] " e))))))
                          (recur t)))))
+          _ (swap! running disj proc)
           _ (doseq [f pumps] (deref f 2000 nil))
           ms (- (System/currentTimeMillis) start)
           out (str out-w)
@@ -75,7 +94,8 @@
                     :else (str "--- exit " exit ", " ms " ms"))
                   ", ran " path " in " (System/getProperty "user.dir") " ---"
                   (when (seq out) (str "\n--- stdout ---\n" (truncate out)))
-                  (when (seq err) (str "\n--- stderr ---\n" (truncate err))))})))
+                  (when (seq err) (str "\n--- stderr ---\n" (truncate err)))
+                  (progress/dropped-note "output" @dropped))})))
 
 (defn tool-run-script [args]
   (tools/background args

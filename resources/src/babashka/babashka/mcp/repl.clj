@@ -21,6 +21,16 @@
 
 (defonce ^:private connections (atom {}))
 
+(def ^:private max-connections 16)
+
+(defn- cap
+  "s with more appended, keeping at most progress/max-buffer-chars."
+  [s more]
+  (let [room (- progress/max-buffer-chars (count s))]
+    (cond (<= room 0) s
+          (<= (count more) room) (str s more)
+          :else (str s (subs more 0 room) "\n[more output dropped]"))))
+
 (defn- truncate [s]
   (let [s (str s)]
     (if (> (count s) max-output-chars)
@@ -108,8 +118,8 @@
                  (swap! acc (fn [a]
                               (cond-> a
                                 value (update :values conj value)
-                                out (update :out str out)
-                                err (update :err str err)
+                                out (update :out cap out)
+                                err (update :err cap err)
                                 ex (assoc :ex (str/replace-first ex #"^class " "")
                                           :root-ex (some-> root-ex (str/replace-first #"^class " "")))
                                 status (update :status (fnil into #{}) status))))
@@ -155,10 +165,12 @@
         (loop []
           (let [m (edn/read {:eof ::eof :default tagged-literal} r)]
             (when-not (= ::eof m)
-              (.put q m)
+              ;; output nobody collects (between evals) is dropped once the queue is full
+              (.offer q m)
               (recur))))
         (catch Throwable _ nil)
-        (finally (.put q ::closed))))))
+        ;; make room for the end marker if the queue is full
+        (finally (when-not (.offer q ::closed) (.clear q) (.put q ::closed)))))))
 
 (defn- prepl-send! [{:keys [^java.io.Writer writer]} ^String s]
   (.write writer s)
@@ -170,6 +182,7 @@
   deadline, reporting progress meanwhile. Returns {:msgs :end}, :end being
   :sentinel, :closed or :timeout."
   [^LinkedBlockingQueue q sentinel deadline]
+  (let [out-chars (volatile! 0)]
   (loop [msgs [] reported 0 last-report (System/currentTimeMillis) started (System/currentTimeMillis)]
     (let [t (System/currentTimeMillis)
           left (- deadline t)
@@ -188,14 +201,18 @@
         (nil? m) {:msgs msgs :end :timeout}
         (= ::closed m) {:msgs msgs :end :closed}
         (and (= :ret (:tag m)) (= (pr-str sentinel) (:val m))) {:msgs msgs :end :sentinel :ns (:ns m)}
-        :else (recur (conj msgs m) reported last-report started)))))
+        ;; past the output budget, keep only messages that aren't output
+        (and (#{:out :err} (:tag m))
+             (> (vswap! out-chars + (count (str (:val m)))) progress/max-buffer-chars))
+        (recur msgs reported last-report started)
+        :else (recur (conj msgs m) reported last-report started))))))
 
 (defn- sentinel [] (keyword "babashka.mcp.repl" (str "done-" (java.util.UUID/randomUUID))))
 
 (defn- connect-prepl [{:keys [host port]}]
   (let [sock (doto (java.net.Socket.)
                (.connect (java.net.InetSocketAddress. ^String host (int port)) 5000))
-        q (LinkedBlockingQueue.)
+        q (LinkedBlockingQueue. 10000)
         conn {:kind "prepl"
               :sock sock
               :writer (io/writer (.getOutputStream sock))
@@ -259,6 +276,9 @@
         kind (str/lower-case (or kind "nrepl"))
         host (or host "127.0.0.1")]
     (cond
+      (>= (count @connections) max-connections)
+      (error "Already " max-connections " REPL connections open: repl_disconnect one first.")
+
       (contains? @connections conn-name)
       (error "A connection named " conn-name " is open: "
              (describe-conn conn-name (@connections conn-name))
@@ -354,6 +374,12 @@
            (finally (.close ^java.io.Closeable transport)))
       (.close sock))
     (catch Exception _ nil)))
+
+(defn close-all!
+  "Closes every connection, as the server shuts down."
+  []
+  (let [[old _] (swap-vals! connections empty)]
+    (run! close! (vals old))))
 
 (defn tool-repl-disconnect [{:keys [name]}]
   (let [conn-name (or name "default")

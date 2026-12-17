@@ -266,6 +266,12 @@ Tools: " (str/join ", " tool-names)))
               (when (or (:tools opts) (:disable-tools opts))
                 (reset! enabled-tools
                         (reduce disj (or (:tools opts) (set tool-names)) (:disable-tools opts))))
+              (.addShutdownHook (Runtime/getRuntime)
+                                (Thread. (fn []
+                                           (script/kill-all!)
+                                           (repl/close-all!)
+                                           (tools/shutdown!))))
+              (future (tools/maybe-prune!))
               (if (:http opts) (serve-http! (:http opts)) (serve-stdio!)))
         "--http" (if (and addr (not (str/starts-with? addr "-")))
                    (recur (drop 2 args) (assoc opts :http addr))

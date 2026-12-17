@@ -31,3 +31,38 @@
         from (min @seen (count s))]
     (reset! seen (count s))
     (subs s from)))
+
+(def max-buffer-chars
+  "The most output kept per stream of one evaluation or script."
+  1000000)
+
+(defn capped-writer
+  "A Writer that appends to the StringWriter sw until it holds
+  max-buffer-chars, then drops the rest, adding the count to dropped."
+  [^java.io.StringWriter sw dropped]
+  (let [kept (atom 0)
+        put (fn [^String s]
+              (let [room (- max-buffer-chars @kept)
+                    n (count s)]
+                (if (<= n room)
+                  (do (.write sw s) (swap! kept + n))
+                  (do (when (pos? room) (.write sw (subs s 0 room)) (swap! kept + room))
+                      (swap! dropped + (- n (max room 0)))))))]
+    (proxy [java.io.Writer] []
+      (write
+        ([x] (cond (string? x) (put x)
+                   (integer? x) (put (str (char x)))
+                   :else (put (String. ^chars x))))
+        ([x off len]
+         (if (string? x)
+           (put (subs x off (+ off len)))
+           (put (String. ^chars x (int off) (int len))))))
+      (flush [])
+      (close []))))
+
+(defn dropped-note
+  "A line saying how much output was dropped, or nil."
+  [what n]
+  (when (pos? n)
+    (str "\n[" n " more chars of " what " were not kept: the server keeps "
+         max-buffer-chars " per stream]")))

@@ -472,6 +472,8 @@
                     (if (contains? m env-name)
                       m
                       (assoc m env-name {:ctx (sci/fork (base-ctx)) :ns 'user}))))
+      (get env-name))
+  (-> (swap! envs assoc-in [env-name :used] (System/currentTimeMillis))
       (get env-name)))
 
 (defn- ctx-vars
@@ -700,6 +702,8 @@
             at-row (atom nil)
             out-w (java.io.StringWriter.)
             err-w (java.io.StringWriter.)
+            out-dropped (atom 0)
+            err-dropped (atom 0)
             seen-out (atom 0)
             seen-err (atom 0)
             form-at (fn []
@@ -726,7 +730,10 @@
                                                    (eval-chunks run-ctx code start at-row))]
                             (when on-ns (on-ns (ns-name ns)))
                             {:value (format-value val) :ns (ns-name ns)}))
-                        out-w err-w)
+                        (progress/capped-writer out-w out-dropped)
+                        (progress/capped-writer err-w err-dropped))
+                       :out (str out-w)
+                       :err (str err-w)
                        :mutators mutators))
                     (finally
                       (reset! deadline Long/MAX_VALUE)
@@ -783,6 +790,8 @@
              :ns (:ns value)
              :text (truncate
                     (str note
+                         (some->> (progress/dropped-note "output" (+ @out-dropped @err-dropped))
+                                  str/trim (#(str % "\n")))
                          (when (seq out) (str "--- stdout ---\n" out "\n"))
                          (when (seq err) (str "--- stderr ---\n" err "\n"))
                          (if error
@@ -801,11 +810,39 @@
                                 " refs, agents, protocol extensions, Java objects, files) may"
                                 " have changed for good."))))}))))))
 
+;; bounds on what an environment's log keeps
+(def ^:private max-log-entries 2000)
+(def ^:private max-log-chars 1000000)
+
+(defn- trim-log
+  "log within max-log-entries and max-log-chars, dropping the oldest failed
+  entries first, then the oldest. The newest entry stays. Returns
+  [log dropped-count]."
+  [log]
+  (loop [log log dropped 0]
+    (if (or (<= (count log) 1)
+            (and (<= (count log) max-log-entries)
+                 (<= (reduce + (map (comp count :code) log)) max-log-chars)))
+      [log dropped]
+      (let [i (or (first (keep-indexed (fn [i e] (when-not (:end-ns e) i)) (pop log))) 0)]
+        (recur (into (subvec log 0 i) (subvec log (inc i))) (inc dropped))))))
+
+(defn trimmed-note
+  "Says how many of env-name's oldest evals its log dropped, or nil."
+  [env-name]
+  (when-let [n (get-in @envs [env-name :trimmed])]
+    (str " The log keeps at most " max-log-entries " evals and " max-log-chars
+         " chars of code, so its " n " oldest (failed ones first) were dropped.")))
+
 (defn- log-eval!
   "Appends a persistent evaluation to env-name's fiddle log: the code, the
   namespace it started in and the one it ended in (nil when it failed)."
   [env-name entry]
-  (swap! envs update-in [env-name :log] (fnil conj []) entry))
+  (swap! envs update env-name
+         (fn [e]
+           (let [[log dropped] (trim-log (conj (vec (:log e)) entry))]
+             (cond-> (assoc e :log log)
+               (pos? dropped) (update :trimmed (fnil + 0) dropped))))))
 
 ;;;; what outlives this server process: env logs and job results on disk
 
@@ -820,11 +857,70 @@
                      (str (.format started-at (java.time.format.DateTimeFormatter/ofPattern "yyyyMMdd-HHmmss"))
                           "-" (subs (str (java.util.UUID/randomUUID)) 0 8)))]
       (.mkdirs d)
-      ;; keep the 20 most recent sessions
-      (doseq [old (drop 20 (sort-by #(.getName ^java.io.File %) #(compare %2 %1)
-                                    (filter #(.isDirectory ^java.io.File %) (.listFiles (sessions-root)))))]
-        (doseq [f (reverse (file-seq old))] (.delete ^java.io.File f)))
       d)))
+
+;; bounds on the temp files: other servers' sessions are deleted once idle
+;; for max-session-age-ms, or, idle for an hour, when there are more than
+;; max-sessions or they take more than max-sessions-bytes. Each session
+;; keeps at most max-env-files env logs.
+(def ^:private max-session-age-ms (* 7 24 60 60 1000))
+(def ^:private max-sessions 10)
+(def ^:private max-sessions-bytes (* 100 1024 1024))
+(def ^:private max-env-files 50)
+
+(defn- delete-tree! [^java.io.File f]
+  (doseq [x (reverse (file-seq f))] (.delete ^java.io.File x)))
+
+(defn- prune-sessions!
+  "Applies the bounds above to the temp files, this session's included."
+  []
+  (try
+    (let [t (System/currentTimeMillis)
+          info (fn [d] (let [fs (filter #(.isFile ^java.io.File %) (file-seq d))]
+                         {:dir d
+                          :touched (reduce max (.lastModified ^java.io.File d) (map #(.lastModified ^java.io.File %) fs))
+                          :bytes (reduce + 0 (map #(.length ^java.io.File %) fs))}))
+          others (->> (.listFiles (sessions-root))
+                      (filter #(and (.isDirectory ^java.io.File %) (not= % @session-dir)))
+                      (map info)
+                      (sort-by :touched >))
+          idle? #(> (- t (:touched %)) (* 60 60 1000))
+          own (:bytes (info @session-dir))]
+      (loop [[s & more :as kept] (reverse others) ; oldest first
+             n (count others)
+             bytes (+ own (reduce + 0 (map :bytes others)))]
+        (when s
+          (if (or (> (- t (:touched s)) max-session-age-ms)
+                  (and (idle? s) (or (> n max-sessions) (> bytes max-sessions-bytes))))
+            (do (delete-tree! (:dir s))
+                (recur more (dec n) (- bytes (:bytes s))))
+            (recur more n bytes))))
+      (doseq [f (drop max-env-files
+                      (sort-by #(.lastModified ^java.io.File %) >
+                               (.listFiles (io/file @session-dir "envs"))))]
+        (.delete ^java.io.File f)))
+    (catch Exception _ nil)))
+
+(defonce ^:private last-prune (atom 0))
+
+(defn maybe-prune!
+  "Prunes at most once an hour."
+  []
+  (let [t (System/currentTimeMillis)
+        prev @last-prune]
+    (when (and (> (- t prev) (* 60 60 1000)) (compare-and-set! last-prune prev t))
+      (prune-sessions!))))
+
+(defn shutdown!
+  "Removes what only this server process needs: its job results, and its
+  session directory when it holds no env logs."
+  []
+  (try
+    (when (realized? session-dir)
+      (delete-tree! (io/file @session-dir "jobs"))
+      (when (empty? (seq (.listFiles (io/file @session-dir "envs"))))
+        (delete-tree! @session-dir)))
+    (catch Exception _ nil)))
 
 (defn- safe-name [s] (str/replace (str s) #"[^A-Za-z0-9_.-]" "_"))
 
@@ -844,6 +940,7 @@
   (try
     (let [entries (filter :end-ns (get-in @envs [env-name :log]))]
       (when (seq entries)
+        (maybe-prune!)
         (spit (session-file "envs" (str (safe-name env-name) ".clj"))
               (script-text env-name entries
                            (str "Saved after each eval_persist; env_load {path, env: "
@@ -867,6 +964,44 @@
          (when (seq earlier)
            (str "\nSaved by earlier servers (env_load {path, env} restores one):\n"
                 (str/join "\n" earlier))))))
+
+;;;; idle environments are dropped; their logs stay on disk for env_load
+
+(def ^:private max-envs 32)
+(def ^:private max-idle-ms (* 12 60 60 1000))
+
+;; dropped environment name -> {:path :at}, the 50 most recent
+(defonce ^:private evicted (atom {}))
+
+(defn- evict-envs!
+  "Drops environments idle for max-idle-ms, and the least recently used
+  beyond max-envs counting incoming, which is about to be used. Never one
+  that is running an eval."
+  [incoming]
+  (let [t (now)
+        es @envs
+        busy? #(some-> (get @env-locks %) :holder deref)
+        candidates (->> es
+                        (remove (fn [[n _]] (or (= n incoming) (busy? n))))
+                        (sort-by (fn [[_ e]] (or (:used e) 0))))
+        excess (- (count (assoc es incoming nil)) max-envs)
+        victims (distinct (concat (map key (take (max 0 excess) candidates))
+                                  (keep (fn [[n e]] (when (> (- t (or (:used e) t)) max-idle-ms) n))
+                                        candidates)))]
+    (doseq [n victims]
+      (let [saved? (seq (filter :end-ns (get-in @envs [n :log])))]
+        (swap! envs dissoc n)
+        (swap! env-locks dissoc n)
+        (when saved?
+          (swap! evicted (fn [m]
+                           (let [m (assoc m n {:at t :path (.getPath (io/file @session-dir "envs" (str (safe-name n) ".clj")))})]
+                             (into {} (take-last 50 (sort-by (comp :at val) m)))))))))))
+
+(defn- evicted-note []
+  (when-let [es (seq (sort-by key @evicted))]
+    (str "\nDropped after " (quot max-idle-ms 3600000) " h idle or past " max-envs
+         " environments (env_load {path, env} restores one):\n"
+         (str/join "\n" (for [[n {:keys [path]}] es] (str "  " n ": " path))))))
 
 ;;;; one-time tips appended to results
 
@@ -908,6 +1043,8 @@
   (let [fix (when-not file (repair/repair code))
         code (or (:code fix) code)
         env-name (or env "default")
+        _ (evict-envs! env-name)
+        _ (swap! evicted dissoc env-name)
         {:keys [ctx] :as e} (env! env-name)
         start-ns (symbol (or ns (:ns e)))
         res (run-eval {:ctx (if keep? ctx (sci/fork ctx))
@@ -945,15 +1082,19 @@
   (let [id (str (swap! job-counter inc))
         job (atom {:id id :label label :started (now)
                    :seen-out (atom 0) :seen-err (atom 0)})]
-    ;; keep the 20 most recent jobs
-    (swap! jobs (fn [m] (dissoc (assoc m id job) (str (- (parse-long id) 20)))))
+    ;; keep the 20 most recent jobs, and their result files
+    (let [old (str (- (parse-long id) 20))]
+      (swap! jobs (fn [m] (dissoc (assoc m id job) old)))
+      (.delete (io/file @session-dir "jobs" (str old ".log"))))
     (binding [*job* job
               ;; the tool call returns now, so its progress token is done
               progress/*report* nil]
       (future
         (let [r (try (f) (catch Throwable e {:error? true :text (str "Error: " (ex-message e))}))
               log (session-file "jobs" (str id ".log"))]
-          (swap! job assoc :result r :finished (now))
+          ;; the result holds what is shown from now on: let the buffers go
+          (swap! job #(-> % (assoc :result r :finished (now))
+                          (dissoc :out-w :err-w :form-at :run-start :deadline :cancel!)))
           (try (spit log (str "Job " id " (" label ")\n" (if (map? r) (:text r) r) "\n"))
                (catch Exception _ nil)))))
     (str "Started job " id " (" label "). eval_status with id " (pr-str id)
@@ -1038,6 +1179,7 @@
                                  (when h (str ", busy: " (:label h) " for " (- (now) (:since h)) " ms"))
                                  ")")))
            "No environments yet. eval and eval_persist create \"default\" on first use.")
+         (evicted-note)
          "\n" (server-note))))
 
 ;;;; fiddle log: what eval_persist did, replayable as a script
@@ -1053,7 +1195,7 @@
         log (log-of env-name)]
     (str "Fiddle log of environment " env-name ", oldest first. export_script writes the"
          " successful entries as a script; failed ones are left out, though forms"
-         " before the failure did take effect.\n\n"
+         " before the failure did take effect." (trimmed-note env-name) "\n\n"
          (str/join "\n\n"
                    (map-indexed
                     (fn [i {:keys [code ns end-ns file]}]
@@ -1479,6 +1621,7 @@
                        (str " " dropped " earlier definitions superseded later were left out.")))])
 
           :else [entries (str (count entries) " evaluations, replayed in order.")])
+        summary (str summary (trimmed-note env-name))
         text (script-text env-name entries summary)
         manifest (manifest entries (not-empty vars))]
     (if-not path
