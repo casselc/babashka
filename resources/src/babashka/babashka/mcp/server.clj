@@ -18,32 +18,21 @@
   (or (System/getProperty "babashka.version") "unknown"))
 
 (def instructions
-  (str "Tools to discover and use what this babashka (bb) binary offers. bb is a"
-       " fast-starting native Clojure interpreter for scripting, and it has changed"
-       " since your training data, so check here before relying on memory."
-       " search is the catch-all; apropos, find_doc, doc, list_namespaces and"
-       " ns_publics read the docstrings in the binary; list_classes and doc cover"
-       " Java classes (interop works only on classes bb includes); about gives the"
-       " version and built-in library versions. eval tries code and discards its"
-       " changes, eval_persist keeps them in a named environment, isolated_eval"
-       " starts fresh. Each environment logs its eval_persist calls: env_history"
-       " shows the log, eject turns it into a runnable script for a human, and"
-       " env_load starts an environment from a file.\n\n"
-       "Facts: Built in, no dependency needed: JSON (cheshire.core), XML"
-       " (clojure.data.xml), YAML (clj-yaml.core, YAML 1.1), CSV (clojure.data.csv),"
-       " HTML parsing (Jsoup, org.jsoup.Jsoup), HTML generation (hiccup2.core),"
-       " templates (selmer.parser), CLI args (babashka.cli), files (babashka.fs),"
-       " processes (babashka.process), HTTP client (babashka.http-client), HTTP"
-       " server (org.httpkit.server), C libraries (babashka.ffi), core.async,"
-       " tools.build, tools.deps, clojure.test, test.check, spec, timbre,"
-       " rewrite-clj. Do not add a built-in library to :deps. Put a script's"
-       " dependencies in a bb.edn next to it, or call babashka.deps/add-deps."
-       " Databases need libraries such as babashka.sqlite in :deps; JDBC drivers"
-       " and clj-http do not work. Exit with a code by throwing"
-       " (ex-info msg {:babashka/exit n}), not System/exit. In .cljc files bb takes"
-       " the first of the :bb and :clj branches. bb interprets code, so prefer"
-       " built-ins that do more per call (frequencies, str/join) over per-element"
-       " loops. More: https://github.com/babashka/skills"))
+  (str "babashka (bb) is a fast-starting native Clojure interpreter that changes"
+       " faster than your training data, so check here before relying on memory."
+       " Start with search; eval to try code.\n\n"
+       "Built in, never add to :deps: JSON cheshire.core, XML clojure.data.xml,"
+       " YAML clj-yaml.core (YAML 1.1), CSV clojure.data.csv, HTML parsing"
+       " org.jsoup.Jsoup, HTML generation hiccup2.core, templates selmer.parser,"
+       " CLI babashka.cli, files babashka.fs, processes babashka.process, HTTP"
+       " babashka.http-client and org.httpkit.server, C libraries babashka.ffi,"
+       " core.async, tools.build, tools.deps, clojure.test, test.check, spec,"
+       " timbre, rewrite-clj. Other dependencies go in bb.edn :deps or"
+       " babashka.deps/add-deps. JDBC and clj-http don't work; for databases use"
+       " babashka.sqlite and similar. Exit with (throw (ex-info msg"
+       " {:babashka/exit n})), not System/exit. In .cljc, bb takes the first of"
+       " :bb and :clj. bb interprets code, so prefer built-ins that do more per"
+       " call over per-element loops. More: https://github.com/babashka/skills"))
 
 (def all-tools (into tools/tools repl/tools))
 
@@ -105,7 +94,7 @@
                                          (first supported-versions))
                       :capabilities {:tools {:listChanged false}}
                       :serverInfo {:name "babashka" :version (bb-version)}
-                      :instructions (str instructions repl/instructions)}))
+                      :instructions instructions}))
         "ping" (result id {})
         "tools/list" (result id {:tools (tool-list)})
         "tools/call" (if-let [r (call-tool params)]

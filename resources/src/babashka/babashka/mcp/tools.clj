@@ -818,121 +818,121 @@
 
 (def tools
   [{:name "search"
-    :description "Catch-all search over what this babashka binary offers: loaded namespaces, var names, var docstrings and Java classes. Start here when you do not know where something lives. The query is a case-insensitive regex (or literal text)."
+    :description "Catch-all search of this bb's namespaces, vars (names and docstrings) and Java classes, plus task hints. Start here. Query is a case-insensitive regex or text."
     :inputSchema {:type "object"
-                  :properties {:query {:type "string" :description "Regex or text, e.g. \"json\" or \"parse.*date\""}
-                               :limit {:type "integer" :description "Max results per section (default 20)"}}
+                  :properties {:query {:type "string" :description "e.g. \"json\", \"parse.*date\""}
+                               :limit {:type "integer" :description "Per section (default 20)"}}
                   :required ["query"]}
     :fn tool-search}
    {:name "apropos"
-    :description "Find vars whose name matches a case-insensitive regex, across all loaded namespaces or one namespace. Returns qualified names, kind and the first docstring line."
+    :description "Vars whose name matches a case-insensitive regex, with their first docstring line."
     :inputSchema {:type "object"
                   :properties {:query {:type "string"}
-                               :ns {:type "string" :description "Restrict to this namespace"}
-                               :search_docs {:type "boolean" :description "Match docstrings instead of names"}
+                               :ns {:type "string" :description "Only this namespace"}
+                               :search_docs {:type "boolean" :description "Match docstrings instead"}
                                :limit {:type "integer" :description "Default 50"}}
                   :required ["query"]}
     :fn tool-apropos}
    {:name "find_doc"
-    :description "Like clojure.repl/find-doc: full documentation of every var whose docstring matches a case-insensitive regex."
+    :description "Full docs of every var whose docstring matches a regex (clojure.repl/find-doc)."
     :inputSchema {:type "object"
                   :properties {:query {:type "string"}
                                :limit {:type "integer" :description "Default 25"}}
                   :required ["query"]}
     :fn tool-find-doc}
    {:name "doc"
-    :description "Documentation for a var, special form, macro, namespace or Java class. For a var: arglists, docstring and where it is defined. For a namespace: its docstring and public vars. For a class: constructors, fields and methods. Namespaces that are bundled but not loaded are required first."
+    :description "Docs for a var, macro, special form, namespace or Java class. Loads bundled namespaces as needed."
     :inputSchema {:type "object"
-                  :properties {:symbol {:type "string" :description "e.g. clojure.string/split, babashka.fs, java.time.Instant, str/join"}
-                               :ns {:type "string" :description "Namespace to resolve unqualified or aliased symbols in (default user)"}}
+                  :properties {:symbol {:type "string" :description "e.g. clojure.string/split, babashka.fs, java.time.Instant"}
+                               :ns {:type "string" :description "For aliases and unqualified symbols (default user)"}}
                   :required ["symbol"]}
     :fn tool-doc}
    {:name "source"
-    :description "Source code of a var (clojure.repl/source-fn). Works offline for code loaded from files and for bundled sources. For built-in vars bb downloads the matching library jars from Maven, which needs network access; otherwise the definition's file and line are returned."
+    :description "Source of a var. Built-in vars need network (bb fetches library jars); otherwise returns file and line."
     :inputSchema {:type "object"
-                  :properties {:symbol {:type "string" :description "Qualified symbol, e.g. babashka.fs/glob"}
+                  :properties {:symbol {:type "string" :description "e.g. babashka.fs/glob"}
                                :timeout_ms {:type "integer" :description "Default 60000"}}
                   :required ["symbol"]}
     :fn tool-source}
    {:name "list_namespaces"
-    :description "All loaded namespaces with the first line of their docstring, optionally filtered by a regex."
+    :description "Loaded namespaces with their first docstring line."
     :inputSchema {:type "object"
                   :properties {:filter {:type "string"}}}
     :fn tool-list-namespaces}
    {:name "ns_publics"
-    :description "Public vars of a namespace with arglists and the first docstring line, optionally filtered by a regex on the var name."
+    :description "Public vars of a namespace with arglists and first docstring line."
     :inputSchema {:type "object"
                   :properties {:ns {:type "string"}
                                :filter {:type "string"}}
                   :required ["ns"]}
     :fn tool-ns-publics}
    {:name "list_classes"
-    :description "Java classes babashka supports (babashka.classes/all-classes), optionally filtered by a regex. Only these classes can be used from bb code."
+    :description "Java classes bb includes. Interop works only with these."
     :inputSchema {:type "object"
-                  :properties {:filter {:type "string" :description "e.g. \"java.time\" or \"Http\""}
+                  :properties {:filter {:type "string" :description "Regex, e.g. java.time"}
                                :limit {:type "integer" :description "Default 200"}}}
     :fn tool-list-classes}
    {:name "complete"
-    :description "REPL completions for a prefix: vars, namespaces, aliases, classes and keywords, as the bb nREPL server offers them."
+    :description "REPL completions for a prefix."
     :inputSchema {:type "object"
-                  :properties {:prefix {:type "string" :description "e.g. \"str/sp\", \"babashka.fs/gl\", \"java.time.\""}
-                               :ns {:type "string" :description "Namespace whose aliases apply (default user)"}}
+                  :properties {:prefix {:type "string" :description "e.g. \"str/sp\", \"java.time.\""}
+                               :ns {:type "string" :description "For aliases (default user)"}}
                   :required ["prefix"]}
     :fn tool-complete}
    {:name "eval"
-    :description "Try Clojure code with babashka: returns the value (pretty printed) plus captured stdout and stderr, then throws away the changes to the environment. Defs, requires, aliases, namespace switches, var roots, and the atoms, volatiles and multimethods held directly by vars are put back; built-in vars are read-only. Other state the code reaches (nested atoms, refs, agents, protocol extensions, Java objects, files, processes) can still change; the result notes state-changing calls it spots. Use eval_persist to keep changes. Code runs with the same permissions as this server; do not call System/exit, throw (ex-info msg {:babashka/exit n}) instead."
+    :description "Try code, then discard its changes (defs, requires, var roots, atoms held by vars; built-ins are read-only). Files, processes and deeper state can still change. Returns value, stdout and stderr."
     :inputSchema {:type "object"
-                  :properties {:code {:type "string" :description "One or more Clojure forms; the value of the last is returned"}
-                               :env {:type "string" :description "Environment to start from (default \"default\"); see eval_persist"}
-                               :ns {:type "string" :description "Namespace to evaluate in (default: the environment's current namespace, initially user)"}
+                  :properties {:code {:type "string" :description "Forms; the last value is returned"}
+                               :env {:type "string" :description "Environment to start from (default \"default\")"}
+                               :ns {:type "string" :description "Default: the environment's current namespace"}
                                :timeout_ms {:type "integer" :description "Default 30000"}}
                   :required ["code"]}
     :fn tool-eval}
    {:name "eval_persist"
-    :description "Evaluate Clojure code with babashka and keep its changes in a named environment, REPL style: defs, requires, aliases and the current namespace (after in-ns or ns) are there for the next eval or eval_persist with the same env. Environments are isolated from each other and are created on first use from babashka's state when the server started. The lookup tools (doc, apropos, source...) do not see environment definitions; evaluate (clojure.repl/doc my-fn) instead. Returns the value plus captured stdout and stderr."
+    :description "Evaluate and keep the changes in a named environment, REPL style (defs, requires, current ns). Environments are isolated. Lookup tools don't see their definitions: eval (doc my-fn) instead."
     :inputSchema {:type "object"
-                  :properties {:code {:type "string" :description "One or more Clojure forms; the value of the last is returned"}
-                               :env {:type "string" :description "Environment name (default \"default\")"}
-                               :ns {:type "string" :description "Namespace to evaluate in (default: the environment's current namespace, initially user)"}
+                  :properties {:code {:type "string" :description "Forms; the last value is returned"}
+                               :env {:type "string" :description "Default \"default\""}
+                               :ns {:type "string" :description "Default: the environment's current namespace"}
                                :timeout_ms {:type "integer" :description "Default 30000"}}
                   :required ["code"]}
     :fn tool-eval-persist}
    {:name "isolated_eval"
-    :description "Evaluate Clojure code in a fresh environment, as babashka was when the server started, and throw the environment away afterwards. Nothing from earlier eval_persist calls is visible. Returns the value plus captured stdout and stderr."
+    :description "Evaluate in a fresh, throwaway environment (bb as it started)."
     :inputSchema {:type "object"
-                  :properties {:code {:type "string" :description "One or more Clojure forms; the value of the last is returned"}
-                               :ns {:type "string" :description "Namespace to evaluate in (default user)"}
+                  :properties {:code {:type "string" :description "Forms; the last value is returned"}
+                               :ns {:type "string" :description "Default user"}
                                :timeout_ms {:type "integer" :description "Default 30000"}}
                   :required ["code"]}
     :fn tool-isolated-eval}
    {:name "list_envs"
-    :description "Eval environments that exist, with the current namespace of each."
+    :description "Environments and their current namespace."
     :inputSchema {:type "object" :properties {}}
     :fn tool-list-envs}
    {:name "env_history"
-    :description "The fiddle log of an environment: each eval_persist call's code, in order, with the namespace it ran in and whether it failed. Use it to review how you got to the current state before eject."
+    :description "An environment's eval_persist log, in order: code, namespace and failures."
     :inputSchema {:type "object"
-                  :properties {:env {:type "string" :description "Environment name (default \"default\")"}}}
+                  :properties {:env {:type "string" :description "Default \"default\""}}}
     :fn tool-env-history}
    {:name "eject"
-    :description "Turn an environment's successful eval_persist calls into a runnable babashka script a human can keep: the code in order, with in-ns forms where the namespace changed, so requires and add-deps run before the code that needs them. Without path, returns the script text; with path, writes it there. eval and isolated_eval calls are not part of it. Review the result: exploratory calls with side effects are kept as they were."
+    :description "Write an environment's successful eval_persist calls as a runnable bb script; without path, return the text. Side effects are kept, so review it."
     :inputSchema {:type "object"
-                  :properties {:env {:type "string" :description "Environment name (default \"default\")"}
-                               :path {:type "string" :description "File to write, e.g. scripts/report.clj. Relative to the server's working directory."}
-                               :last_def_only {:type "boolean" :description "Keep only the last definition of each var (and defmethod, s/def), dropping earlier drafts. The last draft goes where the first one was, as if edited in place in a file, unless it needs a var or require that came later; then it stays where it was evaluated. Best effort: review the script."}
-                               :overwrite {:type "boolean" :description "Replace path if it exists (default false)"}}}
+                  :properties {:env {:type "string" :description "Default \"default\""}
+                               :path {:type "string" :description "File to write, relative to the server's working directory"}
+                               :last_def_only {:type "boolean" :description "Keep only the last definition of each var (best effort)"}
+                               :overwrite {:type "boolean" :description "Replace an existing file (default false)"}}}
     :fn tool-eject}
    {:name "env_load"
-    :description "Start an environment from a Clojure or bb file, for example a script eject wrote and a human then edited. The file is evaluated as one eval_persist call, so its definitions, requires and final namespace are there for the next eval_persist and it shows in env_history."
+    :description "Load a file into an environment as one eval_persist call, e.g. an edited eject script."
     :inputSchema {:type "object"
-                  :properties {:path {:type "string" :description "File to load, relative to the server's working directory"}
-                               :env {:type "string" :description "Environment name (default \"default\")"}
-                               :replace {:type "boolean" :description "Discard an existing environment of that name first (default false)"}
+                  :properties {:path {:type "string" :description "Relative to the server's working directory"}
+                               :env {:type "string" :description "Default \"default\""}
+                               :replace {:type "boolean" :description "Discard an existing environment first (default false)"}
                                :timeout_ms {:type "integer" :description "Default 120000"}}
                   :required ["path"]}
     :fn tool-env-load}
    {:name "about"
-    :description "This babashka's version, build features and the versions of its built-in libraries (like bb describe and bb print-deps). Check it before claiming bb lacks a feature."
+    :description "Version, features and built-in library versions of this bb."
     :inputSchema {:type "object" :properties {}}
     :fn tool-about}])
 

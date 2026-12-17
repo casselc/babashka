@@ -325,37 +325,32 @@
           (str "Disconnected " conn-name "."))
       (error "No connection named " conn-name "."))))
 
-(def instructions
-  (str " repl_connect attaches to a REPL running elsewhere (nREPL from bb, Clojure,"
-       " shadow-cljs and others, or a prepl) so repl_eval can run code in that"
-       " process; repl_list and repl_disconnect manage the connections."))
-
 (def tools
   [{:name "repl_connect"
-    :description "Open a named connection to a REPL server running outside this one: any nREPL server (bb nrepl-server, Clojure with nREPL, Leiningen, shadow-cljs, ...) or a prepl (clojure.core.server/io-prepl). With no port, reads .nrepl-port (then .shadow-cljs/nrepl.port) in the server's working directory. Only localhost is allowed unless bb mcp was started with --allow-remote-repl. Plain socket REPLs are not supported. Each nREPL connection uses its own session, so it does not disturb an editor attached to the same server."
+    :description "Connect by name to a running nREPL (bb, Clojure, shadow-cljs...) or prepl. Without port, reads .nrepl-port or .shadow-cljs/nrepl.port. Localhost only unless bb mcp has --allow-remote-repl."
     :inputSchema {:type "object"
-                  :properties {:name {:type "string" :description "Name for the connection (default \"default\")"}
-                               :kind {:type "string" :enum ["nrepl" "prepl"] :description "Default nrepl"}
+                  :properties {:name {:type "string" :description "Default \"default\""}
+                               :kind {:type "string" :enum ["nrepl" "prepl"]}
                                :host {:type "string" :description "Default 127.0.0.1"}
                                :port {:type "integer"}
-                               :port_file {:type "string" :description "File holding the port, e.g. .nrepl-port"}
-                               :socket {:type "string" :description "Path of a Unix domain socket (nREPL only), instead of host and port"}}}
+                               :port_file {:type "string" :description "e.g. .nrepl-port"}
+                               :socket {:type "string" :description "Unix socket path (nREPL), instead of host and port"}}}
     :fn tool-repl-connect}
    {:name "repl_eval"
-    :description "Evaluate Clojure code over a connection opened with repl_connect, in that process. Returns each value, captured stdout and stderr, and the exception if one was thrown. State persists in the remote process as in any REPL. On timeout an nREPL connection is sent an interrupt; a prepl connection, which cannot be interrupted, is closed. Code that reads stdin gets end of input."
+    :description "Evaluate code in a connected REPL's process. Returns values, stdout, stderr and exception. On timeout nREPL is interrupted; prepl is disconnected."
     :inputSchema {:type "object"
-                  :properties {:code {:type "string" :description "One or more forms"}
-                               :name {:type "string" :description "Connection name (default \"default\")"}
-                               :ns {:type "string" :description "Namespace to evaluate in (default: the connection's current one)"}
+                  :properties {:code {:type "string" :description "Forms"}
+                               :name {:type "string" :description "Default \"default\""}
+                               :ns {:type "string" :description "Default: the connection's current namespace"}
                                :timeout_ms {:type "integer" :description "Default 30000"}}
                   :required ["code"]}
     :fn tool-repl-eval}
    {:name "repl_list"
-    :description "Open REPL connections with their kind, address, current namespace and server versions."
+    :description "Open REPL connections."
     :inputSchema {:type "object" :properties {}}
     :fn tool-repl-list}
    {:name "repl_disconnect"
-    :description "Close a REPL connection (its nREPL session is closed too; the remote process keeps running)."
+    :description "Close a REPL connection."
     :inputSchema {:type "object"
                   :properties {:name {:type "string" :description "Default \"default\""}}}
     :fn tool-repl-disconnect}])

@@ -78,7 +78,7 @@
         (testing "the tools are listed and described"
           (is (every? (set (map :name (-> (rs 2) :result :tools)))
                       ["repl_connect" "repl_eval" "repl_list" "repl_disconnect"]))
-          (is (str/includes? (-> (rs 1) :result :instructions) "repl_connect")))
+          (is (str/includes? (-> (rs 1) :result :instructions) "babashka")))
         (testing "connect to nREPL and prepl, refuse other hosts"
           (is (str/includes? (text (rs 3)) "Connected. n: nrepl"))
           (is (str/includes? (text (rs 4)) "Connected. p: prepl"))
